@@ -1,0 +1,608 @@
+<?php
+$pageTitle   = '設定';
+$uid         = (int)$_SESSION['user_id'];
+$base        = appBase();
+$username    = $_SESSION['username'] ?? '';
+$tfm         = new TwoFAModel();
+$totpInfo    = $tfm->getTOTP($uid);
+$passkeys    = $tfm->getPasskeys($uid);
+$hasPasskey  = $tfm->hasPasskey($uid);
+$passkeySkip = $tfm->getPasskeySkip2FA($uid);
+$wm          = new WalletModel();
+$wallets     = $wm->getActive($uid);
+
+$totpSetup  = ($_GET['totp'] ?? '') === 'setup';
+$showBackup = ($_GET['totp'] ?? '') === 'backup' && !empty($_SESSION['totp_backup_codes']);
+$totpSecret = '';
+if ($totpSetup) { $p = $tfm->getTOTP($uid); $totpSecret = $p['secret'] ?? ''; }
+
+$backupCodes = [];
+if ($showBackup) { $backupCodes = $_SESSION['totp_backup_codes']; unset($_SESSION['totp_backup_codes']); }
+
+$currentTheme = $_SESSION['theme'] ?? 'system';
+try {
+    $st = Database::getInstance()->prepare('SELECT theme FROM user_settings WHERE user_id=?');
+    $st->execute([$uid]); $row = $st->fetch();
+    if ($row) { $currentTheme = $row['theme']; $_SESSION['theme'] = $currentTheme; }
+} catch (Exception $e) {}
+
+// 再認証完了フラグ
+$reauthDone  = $_GET['reauth_done'] ?? '';
+// バックアップ用パスワード（再認証後に生成済み）
+$backupPw    = ($reauthDone === 'backup') ? ($_SESSION['backup_pw'] ?? '') : '';
+$has2fa      = $totpInfo && $totpInfo['enabled'];
+// インポート認証完了チェック
+$importReady = ($reauthDone === 'import' && !empty($_SESSION['reauth_ok']) && $_SESSION['reauth_ok'] === 'import' && !empty($_SESSION['import_tmp_path']));
+// テーマ保存メッセージ（セッション→1回表示）
+$themeSavedMsg = $_SESSION['theme_saved_msg'] ?? '';
+if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
+?>
+
+<div class="page-header">
+  <h1>⚙️ 設定</h1>
+  <p>テーマ・セキュリティ・データ管理</p>
+</div>
+
+<!-- テーマ -->
+<div class="settings-section">
+  <h3>🎨 テーマ設定</h3>
+  <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
+    「システム連動」は端末のダーク/ライト設定に追従します。選択で即時保存・適用されます。
+  </p>
+  <div class="radio-group" id="theme-radios">
+    <?php foreach (['system'=>'🔆 システム連動','dark'=>'🌙 ダーク','light'=>'☀️ ライト'] as $val=>$label): ?>
+    <label class="theme-radio-label" style="cursor:pointer;<?= $currentTheme===$val?'border-color:var(--accent);color:var(--accent)':'' ?>">
+      <input type="radio" name="theme_choice" value="<?= $val ?>" <?= $currentTheme===$val?'checked':'' ?>>
+      <?= $label ?>
+    </label>
+    <?php endforeach; ?>
+  </div>
+  <!-- 保存済みメッセージ（このページ滞在中は表示、離れたら消える） -->
+  <div id="theme-save-status" style="margin-top:.55rem;font-size:.78rem;color:var(--income);min-height:1.2em"></div>
+</div>
+
+<!-- 2FA TOTP -->
+<div class="settings-section">
+  <h3>🔐 2段階認証（認証アプリ TOTP）</h3>
+
+<?php if ($showBackup && !empty($backupCodes)): ?>
+  <div style="background:rgba(251,191,36,.1);border:1px solid rgba(251,191,36,.3);border-radius:10px;padding:1rem;margin-bottom:1rem">
+    <p style="font-size:.875rem;font-weight:600;color:#d97706;margin-bottom:.6rem">✅ 2段階認証が有効になりました</p>
+    <p style="font-size:.8rem;color:var(--muted);margin-bottom:.8rem">
+      ⚠️ 以下のバックアップコードを安全な場所に保存してください。<strong style="color:var(--text)">このページを離れると二度と表示されません。</strong>
+    </p>
+    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:.4rem;margin-bottom:.8rem">
+      <?php foreach ($backupCodes as $code): ?>
+      <code style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;
+                   padding:.3rem .6rem;font-family:'DM Mono',monospace;font-size:.88rem;text-align:center;
+                   letter-spacing:.1em"><?= h($code) ?></code>
+      <?php endforeach; ?>
+    </div>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+      <button onclick="copyBkCodes()" class="btn btn-secondary btn-sm">📋 コピー</button>
+      <button onclick="dlBkCodes()" class="btn btn-secondary btn-sm">⬇️ ダウンロード</button>
+    </div>
+  </div>
+  <script>
+  const _bkCodes = <?= json_encode($backupCodes) ?>;
+  const _bkUser  = <?= json_encode($username) ?>;
+  function copyBkCodes(){
+    navigator.clipboard.writeText(_bkCodes.join('\n'))
+      .then(()=>alert('バックアップコードをコピーしました。'))
+      .catch(()=>{ /* fallback */
+        const ta=document.createElement('textarea'); ta.value=_bkCodes.join('\n');
+        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
+        alert('コピーしました。');
+      });
+  }
+  function dlBkCodes(){
+    const txt = 'お小遣い帳 バックアップコード\nユーザー: '+_bkUser+
+                '\n生成日時: '+new Date().toLocaleString('ja-JP')+
+                '\n\n'+_bkCodes.join('\n')+
+                '\n\n※ 各コードは1回のみ使用できます。大切に保管してください。';
+    const blob = new Blob([txt], {type:'text/plain;charset=utf-8'});
+    const url  = URL.createObjectURL(blob);
+    const a    = document.createElement('a');
+    a.href     = url;
+    a.download = 'okodukai-'+_bkUser+'-backupcode.txt';
+    document.body.appendChild(a); a.click();
+    document.body.removeChild(a); URL.revokeObjectURL(url);
+  }
+  </script>
+
+<?php elseif ($totpSetup && $totpSecret): ?>
+  <p style="font-size:.85rem;color:var(--muted);margin-bottom:.85rem">
+    <strong>Step 1:</strong> 認証アプリ（Google Authenticator / Authy など）でQRコードをスキャン
+  </p>
+
+  <!-- QRコード（デフォルト表示） -->
+  <div id="qr-section" style="text-align:center;margin-bottom:.85rem">
+    <div style="display:inline-block;background:#fff;padding:8px;border-radius:10px">
+      <img src="<?= h(TOTP::getQRCodeUrl($username, $totpSecret)) ?>" width="200" height="200" style="display:block">
+    </div>
+  </div>
+
+  <!-- 「QRが読めない場合は」折りたたみ -->
+  <div style="margin-bottom:.85rem">
+    <button type="button" class="btn btn-secondary btn-sm" onclick="toggleManual(this)">
+      📱 QRコードが読めない場合は ▼
+    </button>
+    <div id="manual-info" style="display:none;margin-top:.65rem;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.85rem">
+      <p style="font-size:.75rem;color:var(--muted);margin-bottom:.6rem;font-weight:600">認証アプリに手動で入力する情報</p>
+      <?php foreach (['発行者' => TOTP::ISSUER, 'アカウント' => $username, 'シークレット' => $totpSecret, '種類' => 'TOTP', 'アルゴリズム' => 'SHA-1', '桁数' => '6', '期間' => '30秒'] as $label => $val): ?>
+      <div style="display:flex;gap:.5rem;align-items:baseline;flex-wrap:wrap;margin-bottom:.3rem">
+        <span style="font-size:.72rem;color:var(--muted);width:72px;flex-shrink:0"><?= h($label) ?></span>
+        <code style="font-family:'DM Mono',monospace;font-size:.82rem;color:var(--accent);word-break:break-all;user-select:all"><?= h($val) ?></code>
+      </div>
+      <?php endforeach; ?>
+    </div>
+  </div>
+  <script>
+  function toggleManual(btn){
+    const el = document.getElementById('manual-info');
+    const open = el.style.display !== 'none';
+    el.style.display = open ? 'none' : '';
+    btn.textContent = open ? '📱 QRコードが読めない場合は ▼' : '📱 QRコードが読めない場合は ▲';
+  }
+  </script>
+
+  <p style="font-size:.85rem;color:var(--muted);margin-bottom:.75rem"><strong>Step 2:</strong> アプリの6桁コードを入力して有効化</p>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="verify_totp">
+    <div class="form-group">
+      <input type="text" name="code" required maxlength="6" pattern="[0-9]{6}" inputmode="numeric"
+             autocomplete="one-time-code" autofocus placeholder="000000"
+             style="font-family:'DM Mono',monospace;font-size:1.4rem;text-align:center;letter-spacing:.3em;padding:.65rem">
+    </div>
+    <div class="flex gap-sm">
+      <button type="submit" class="btn btn-primary">有効化</button>
+      <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary">キャンセル</a>
+    </div>
+  </form>
+
+<?php elseif ($has2fa): ?>
+  <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:.85rem">
+    <span style="color:var(--income);font-size:.9rem;font-weight:600">✅ 有効</span>
+  </div>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings"
+        onsubmit="return confirm('2段階認証を無効にしますか？')">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="disable_totp">
+    <button type="submit" class="btn btn-danger btn-sm">2段階認証を無効にする</button>
+  </form>
+
+<?php else: ?>
+  <p style="font-size:.85rem;color:var(--muted);margin-bottom:.85rem">
+    Google Authenticator・Authy などのTOTPアプリで2段階認証を設定できます。
+  </p>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="setup_totp">
+    <button type="submit" class="btn btn-primary btn-sm">2段階認証を設定する</button>
+  </form>
+<?php endif; ?>
+</div>
+
+<!-- パスキー -->
+<div class="settings-section">
+  <h3>🔑 パスキー（生体認証・PIN）</h3>
+  <p style="font-size:.82rem;color:var(--muted);margin-bottom:.85rem">
+    ログイン時の2段階認証として、TOTPの代わりにパスキー（指紋・顔・PIN）を使用できます。
+  </p>
+  <?php if ($hasPasskey): ?>
+  <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.8rem;margin-bottom:.9rem">
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="save_passkey_skip">
+      <label style="display:flex;align-items:flex-start;gap:.65rem;cursor:pointer;color:var(--text)">
+        <input type="checkbox" name="passkey_skip_2fa" value="1" <?= $passkeySkip?'checked':'' ?>
+               style="width:auto;margin-top:.2rem;flex-shrink:0">
+        <div>
+          <div style="font-size:.875rem;font-weight:500;margin-bottom:.18rem">パスキーログイン時はTOTPをスキップ</div>
+          <div style="font-size:.75rem;color:var(--muted)">パスキー認証成功後、TOTPコード入力を省略します</div>
+        </div>
+      </label>
+      <button type="submit" class="btn btn-secondary btn-sm" style="margin-top:.6rem">保存</button>
+    </form>
+  </div>
+  <?php endif; ?>
+
+  <?php if (!empty($passkeys)): ?>
+  <div style="margin-bottom:.85rem">
+    <?php foreach ($passkeys as $pk): ?>
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:.5rem 0;border-bottom:1px solid var(--border);gap:.5rem;flex-wrap:wrap">
+      <div>
+        <div style="font-size:.875rem">🔑 <?= h($pk['device_name']) ?></div>
+        <div style="font-size:.72rem;color:var(--muted)">
+          登録: <?= h(date('Y/m/d', strtotime($pk['created_at']))) ?>
+          <?= $pk['last_used_at'] ? ' / 最終使用: '.h(date('Y/m/d', strtotime($pk['last_used_at']))) : '' ?>
+        </div>
+      </div>
+      <form method="POST" action="<?= h($base) ?>index.php?page=settings" onsubmit="return confirm('削除しますか？')">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+        <input type="hidden" name="action" value="delete_passkey">
+        <input type="hidden" name="passkey_id" value="<?= $pk['id'] ?>">
+        <button type="submit" class="btn btn-danger btn-sm">削除</button>
+      </form>
+    </div>
+    <?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+
+  <div class="form-group">
+    <label>デバイス名</label>
+    <input type="text" id="passkey-device-name" maxlength="50" placeholder="自動取得中..." style="max-width:280px">
+  </div>
+  <button class="btn btn-primary btn-sm" onclick="registerPasskey()">＋ パスキーを登録</button>
+  <div id="passkey-status" style="margin-top:.6rem;font-size:.8rem;color:var(--muted)"></div>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings" id="passkey-form" style="display:none">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="passkey_register_complete">
+    <input type="hidden" name="credential_json" id="credential-json">
+    <input type="hidden" name="device_name" id="passkey-device-name-hidden">
+  </form>
+</div>
+
+<!-- データエクスポート -->
+<div class="settings-section">
+  <h3>📤 データエクスポート</h3>
+  <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem"></p>
+  <div style="display:flex;flex-direction:column;gap:1rem">
+    <!-- ウォレット別 -->
+    <div>
+      <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">ウォレット別取引履歴</p>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:flex-end">
+        <div style="flex:1;min-width:160px">
+          <select id="export-wallet-select">
+            <option value="">ウォレットを選択</option>
+            <?php foreach ($wallets as $w): ?>
+            <option value="<?= $w['id'] ?>"><?= walletTypeIcon($w['type']) ?> <?= h($w['name']) ?></option>
+            <?php endforeach; ?>
+          </select>
+        </div>
+        <button class="btn btn-secondary btn-sm" onclick="startExportWallet()">📥 CSVダウンロード</button>
+      </div>
+    </div>
+    <!-- 期間指定 -->
+    <div>
+      <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">期間指定</p>
+      <div style="display:flex;gap:.6rem;flex-wrap:wrap;align-items:flex-end">
+        <div>
+          <label style="font-size:.75rem;display:block;margin-bottom:.25rem">開始日</label>
+          <div class="date-input-wrap">
+            <input class="date-display" id="exp-from-disp" type="text" placeholder="yyyy/mm/dd" autocomplete="off" maxlength="10" style="width:140px">
+            <input class="date-hidden" id="exp-from-val" type="hidden">
+            <button type="button" class="date-cal-btn">📅</button>
+          </div>
+        </div>
+        <div>
+          <label style="font-size:.75rem;display:block;margin-bottom:.25rem">終了日</label>
+          <div class="date-input-wrap">
+            <input class="date-display" id="exp-to-disp" type="text" placeholder="yyyy/mm/dd" autocomplete="off" maxlength="10" style="width:140px">
+            <input class="date-hidden" id="exp-to-val" type="hidden">
+            <button type="button" class="date-cal-btn">📅</button>
+          </div>
+        </div>
+        <button class="btn btn-secondary btn-sm" style="align-self:flex-end" onclick="startExportPeriod()">📥 CSVダウンロード</button>
+      </div>
+    </div>
+    <!-- バックアップ -->
+    <div>
+      <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">全データバックアップ（パスワード付きZIP）</p>
+      <?php if (!empty($backupPw)): ?>
+      <div style="background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);border-radius:8px;padding:.85rem;margin-bottom:.75rem">
+        <p style="font-size:.82rem;font-weight:600;color:var(--income);margin-bottom:.55rem">✅ 認証完了 — バックアップの準備ができました</p>
+        <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">以下のパスワードでZIPを保護します。メモしてください。</p>
+        <div style="display:flex;gap:.5rem;align-items:center;margin-bottom:.75rem;flex-wrap:wrap">
+          <code style="font-family:'DM Mono',monospace;font-size:1.05rem;letter-spacing:.1em;background:var(--surface2);padding:.35rem .7rem;border-radius:6px;border:1px solid var(--border)"><?= h($backupPw) ?></code>
+          <button onclick="navigator.clipboard.writeText(<?= json_encode($backupPw) ?>)" class="btn btn-secondary btn-sm">📋 コピー</button>
+          <form method="POST" action="<?= h($base) ?>index.php?page=settings" style="display:inline">
+            <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+            <input type="hidden" name="action" value="backup_pw_download">
+            <button type="submit" class="btn btn-secondary btn-sm">⬇️ PW.txt</button>
+          </form>
+        </div>
+        <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+          <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+          <input type="hidden" name="action" value="backup_download">
+          <button type="submit" class="btn btn-primary btn-sm">📦 バックアップZIPをダウンロード</button>
+        </form>
+      </div>
+      <?php elseif ($has2fa || $hasPasskey): ?>
+      <button class="btn btn-secondary btn-sm"
+              onclick="openReauthModal('backup_full','','🔐 バックアップの認証','バックアップを開始するために認証してください。',<?= json_encode($hasPasskey) ?>)">
+        📦 バックアップZIPを作成
+      </button>
+      <?php else: ?>
+      <div style="font-size:.82rem;color:var(--muted)">バックアップには2段階認証（TOTP）またはパスキーの設定が必要です。</div>
+      <?php endif; ?>
+    </div>
+  </div>
+</div>
+
+<!-- インポート -->
+<div class="settings-section">
+  <h3>📥 データインポート</h3>
+  <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
+    バックアップZIP内の <code style="font-size:.8rem">transactions.csv</code> またはエクスポートしたCSVを読み込みます。認証が必要です。
+  </p>
+  <?php if ($importReady): ?>
+  <!-- 認証済み: 実行ボタン -->
+  <div style="background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);border-radius:8px;padding:.85rem;margin-bottom:.75rem">
+    <p style="font-size:.82rem;font-weight:600;color:var(--income);margin-bottom:.55rem">✅ 認証完了 — インポートの準備ができました</p>
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings"
+          onsubmit="return confirm('CSVをインポートしますか？')">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="import_csv">
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+        <button type="submit" class="btn btn-primary btn-sm">インポート実行</button>
+        <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary btn-sm">キャンセル</a>
+      </div>
+    </form>
+  </div>
+  <?php elseif ($has2fa || $hasPasskey): ?>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings" enctype="multipart/form-data">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="import_upload">
+    <div class="form-group">
+      <label>CSVファイルを選択</label>
+      <div style="display:flex;gap:.5rem;align-items:center;flex-wrap:wrap">
+        <label style="display:inline-flex;align-items:center;gap:.4rem;padding:.5rem .9rem;
+                      background:var(--surface2);border:1px solid var(--border);border-radius:8px;
+                      cursor:pointer;font-size:.875rem;color:var(--text);margin:0;transition:border-color .15s"
+               onmouseover="this.style.borderColor='var(--accent)'" onmouseout="this.style.borderColor='var(--border)'">
+          📂 ファイルを選択
+          <input type="file" name="csv_file" accept=".csv" required style="display:none"
+                 onchange="document.getElementById('csv-fname').textContent=this.files[0]?.name||'選択なし'">
+        </label>
+        <span id="csv-fname" style="font-size:.82rem;color:var(--muted)">選択なし</span>
+      </div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-sm">次へ（認証画面へ）</button>
+  </form>
+  <?php else: ?>
+  <div style="font-size:.82rem;color:var(--muted)">インポートには2段階認証（TOTP）またはパスキーの設定が必要です。</div>
+  <?php endif; ?>
+</div>
+
+<!-- 全データ削除（共通認証フロー） -->
+<div class="settings-section danger-zone">
+  <h3 style="color:var(--danger)">🗑️ 全データ削除</h3>
+  <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
+    取引・ウォレット・カテゴリを含む<strong style="color:var(--danger)">すべてのデータ</strong>を削除します。元に戻せません。
+  </p>
+  <?php if ($reauthDone === 'delete_all' && !empty($_SESSION['reauth_ok']) && $_SESSION['reauth_ok']==='delete_all'): ?>
+  <div style="background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.3);border-radius:8px;padding:.85rem">
+    <p style="font-size:.85rem;color:var(--danger);font-weight:600;margin-bottom:.65rem">⚠️ 認証完了 — 最終確認</p>
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings"
+          onsubmit="return confirm('本当にすべてのデータを削除しますか？')">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="delete_all_confirmed">
+      <div class="form-group">
+        <label>確認のため <strong>DELETE</strong> と入力</label>
+        <input type="text" name="confirm_text" required placeholder="DELETE" style="max-width:180px">
+      </div>
+      <div class="flex gap-sm">
+        <button type="submit" class="btn btn-danger">全データを削除する</button>
+        <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary">キャンセル</a>
+      </div>
+    </form>
+  </div>
+  <?php elseif ($has2fa || $hasPasskey): ?>
+  <button class="btn btn-danger btn-sm"
+          onclick="openReauthModal('delete_all','','🔐 全データ削除の認証','全データを削除するために認証してください。',<?= json_encode($hasPasskey) ?>)">
+    🗑️ 全データを削除する
+  </button>
+  <?php else: ?>
+  <div style="font-size:.82rem;color:var(--muted)">
+    全データ削除には2段階認証（TOTP）またはパスキーの設定が必要です。
+    <a href="<?= h($base) ?>index.php?page=settings" style="color:var(--accent)">設定する</a>
+  </div>
+  <?php endif; ?>
+</div>
+
+<script>
+// テーマ：クリックで即時保存・適用
+const THEME_NAMES = {system:'システム連動', dark:'ダーク', light:'ライト'};
+document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{
+  const r = lbl.querySelector('input');
+  function upd(){ lbl.style.borderColor=r.checked?'var(--accent)':''; lbl.style.color=r.checked?'var(--accent)':''; }
+  upd();
+  r.addEventListener('change', async ()=>{
+    document.querySelectorAll('#theme-radios .theme-radio-label').forEach(l=>{
+      const ri=l.querySelector('input');
+      l.style.borderColor=ri.checked?'var(--accent)':''; l.style.color=ri.checked?'var(--accent)':'';
+    });
+    applyTheme(r.value, true);
+    const st = document.getElementById('theme-save-status');
+    st.textContent = '保存中...'; st.style.color = 'var(--muted)';
+    try {
+      const fd = new FormData();
+      fd.append('csrf_token', <?= json_encode($_SESSION['csrf_token'] ?? '') ?>);
+      fd.append('action', 'save_theme');
+      fd.append('theme', r.value);
+      const res = await fetch('<?= h($base) ?>index.php?page=settings', {
+        method:'POST', body:fd, headers:{'X-Requested-With':'XMLHttpRequest'}, credentials:'same-origin'
+      });
+      const json = await res.json();
+      if (json.ok) {
+        const msg = `${THEME_NAMES[r.value]||r.value}：保存しました`;
+        st.textContent = msg; st.style.color = 'var(--income)';
+        // sessionStorageに保存（タブ内ナビゲーション中は維持、タブ閉じで消える）
+        sessionStorage.setItem('kk_theme_saved', msg);
+      } else {
+        st.textContent = '保存に失敗しました'; st.style.color = 'var(--danger)';
+        sessionStorage.removeItem('kk_theme_saved');
+      }
+    } catch(e) {
+      st.textContent = '保存に失敗しました'; st.style.color = 'var(--danger)';
+    }
+  });
+});
+// ページ読み込み時にsessionStorageのメッセージを復元（タブ内遷移で設定画面に戻った時）
+(function(){
+  const msg = sessionStorage.getItem('kk_theme_saved');
+  if (msg) {
+    const st = document.getElementById('theme-save-status');
+    if (st) { st.textContent = msg; st.style.color = 'var(--income)'; }
+  }
+})();
+
+// デバイス名自動取得
+(function(){
+  const inp = document.getElementById('passkey-device-name');
+  if(!inp) return;
+  const ua = navigator.userAgent;
+  let name = '';
+  if      (/iPhone/.test(ua))    name='iPhone';
+  else if (/iPad/.test(ua))      name='iPad';
+  else if (/Android/.test(ua))   name='Android';
+  else if (/Macintosh/.test(ua)) name='Mac';
+  else if (/Windows/.test(ua))   name='Windows PC';
+  else if (/Linux/.test(ua))     name='Linux';
+  if (navigator.userAgentData?.getHighEntropyValues) {
+    navigator.userAgentData.getHighEntropyValues(['model','platform'])
+      .then(v=>{ inp.value=v.model||v.platform||name||'デバイス'; })
+      .catch(()=>{ inp.value=name||'デバイス'; });
+  } else { inp.value=name||'デバイス'; }
+})();
+
+// パスキー登録（Firefox+Android対応版）
+async function registerPasskey(){
+  const st = document.getElementById('passkey-status');
+  if (!window.PublicKeyCredential) {
+    st.textContent = 'このブラウザはパスキーに対応していません。'; st.style.color = 'var(--danger)'; return;
+  }
+  st.textContent = '登録中...'; st.style.color = 'var(--muted)';
+  try {
+    const uid  = new Uint8Array(<?= json_encode(array_values(unpack('C*', pack('N', $uid)))) ?>);
+    const ch   = crypto.getRandomValues(new Uint8Array(32));
+    const rpId = window.location.hostname;
+    const cred = await navigator.credentials.create({ publicKey: {
+      challenge: ch,
+      rp: { name: 'お小遣い帳', id: rpId },
+      user: {
+        id: uid,
+        name: <?= json_encode($username) ?>,
+        displayName: <?= json_encode($username) ?>,
+      },
+      // alg: -7 (ES256), -257 (RS256), -37 (PS256) の順で優先
+      pubKeyCredParams: [
+        { type: 'public-key', alg: -7   },
+        { type: 'public-key', alg: -257 },
+        { type: 'public-key', alg: -37  },
+      ],
+      authenticatorSelection: {
+        userVerification: 'preferred',
+        // Firefox Android は residentKey: 'required' が通らない場合がある
+        residentKey: 'preferred',
+        requireResidentKey: false,
+        // authenticatorAttachment を指定しない = platform/cross-platform 両対応
+      },
+      timeout: 120000,
+      attestation: 'none',
+      // extensions は指定しない（Firefox互換性向上）
+    }});
+
+    // 公開鍵の取得（Firefox は getPublicKey() 未対応のためフォールバック）
+    let pubKey = '';
+    try {
+      if (typeof cred.response.getPublicKey === 'function') {
+        const pkBuf = cred.response.getPublicKey();
+        if (pkBuf) pubKey = _bufToBase64(pkBuf);
+      }
+    } catch(e) {}
+    // getPublicKey が使えなければ attestationObject を代用
+    if (!pubKey) {
+      try { pubKey = _bufToBase64(cred.response.attestationObject); } catch(e) {}
+    }
+
+    const data = {
+      id:    cred.id,
+      rawId: _bufToBase64(cred.rawId),
+      response: {
+        publicKey:         pubKey,
+        clientDataJSON:    _bufToBase64(cred.response.clientDataJSON),
+        attestationObject: _bufToBase64(cred.response.attestationObject),
+      },
+      type: cred.type,
+    };
+    document.getElementById('credential-json').value = JSON.stringify(data);
+    document.getElementById('passkey-device-name-hidden').value = document.getElementById('passkey-device-name').value;
+    document.getElementById('passkey-form').submit();
+  } catch(e) {
+    const msgs = {
+      NotAllowedError:  'キャンセルされました。',
+      NotSupportedError:'このデバイスはパスキー登録に対応していません。',
+      InvalidStateError:'このデバイスは既に登録されています。',
+      SecurityError:    'セキュリティエラー（HTTPSが必要です）。',
+      AbortError:       'タイムアウトしました。再度お試しください。',
+    };
+    st.textContent = msgs[e.name] || ('エラー: ' + (e.message || e.name));
+    st.style.color = 'var(--danger)';
+  }
+}
+
+// ArrayBuffer → Base64 変換（Firefox対応）
+// ArrayBuffer → Base64（Firefox Android対応・apply版）
+function _bufToBase64(buf) {
+  if (!buf) return '';
+  const bytes = new Uint8Array(buf instanceof ArrayBuffer ? buf : buf);
+  let bin = '';
+  const cs = 4096;
+  for (let i = 0; i < bytes.length; i += cs)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + cs));
+  return btoa(bin);
+}
+
+// エクスポート起動（ウォレット別）
+function startExportWallet(){
+  const sel = document.getElementById('export-wallet-select');
+  if(!sel||!sel.value){alert('ウォレットを選択してください。');return;}
+  const hp = <?= json_encode($hasPasskey) ?>;
+  openReauthModal('backup_wallet','',
+    '🔐 エクスポートの認証',
+    'ウォレット別CSVをエクスポートするために認証してください。',
+    hp, {wallet_id: sel.value});
+}
+
+// エクスポート起動（期間別）
+function startExportPeriod(){
+  const from = document.getElementById('exp-from-val')?.value || '';
+  const to   = document.getElementById('exp-to-val')?.value   || '';
+  const hp   = <?= json_encode($hasPasskey) ?>;
+  openReauthModal('backup_period','',
+    '🔐 エクスポートの認証',
+    '期間別CSVをエクスポートするために認証してください。',
+    hp, {period_from: from, period_to: to});
+}
+
+// reauth_step=auth の場合は自動でモーダルを開く（インポート等で認証が必要な場合）
+<?php
+$reauthStep    = $_GET['reauth_step'] ?? '';
+$reauthPurpose = $_GET['purpose']    ?? $_SESSION['reauth_purpose'] ?? '';
+$reauthTitles  = [
+  'import'       => ['🔐 インポートの認証',    'CSVをインポートするために認証してください。'],
+  'backup_full'  => ['🔐 バックアップの認証',  'バックアップを開始するために認証してください。'],
+  'backup_wallet'=> ['🔐 エクスポートの認証', 'ウォレット別CSVをエクスポートするために認証してください。'],
+  'backup_period'=> ['🔐 エクスポートの認証', '期間別CSVをエクスポートするために認証してください。'],
+  'delete_all'   => ['🔐 全データ削除の認証', '全データを削除するために認証してください。'],
+];
+if ($reauthStep === 'auth' && $reauthPurpose && isset($reauthTitles[$reauthPurpose])):
+    [$rtitle, $rdesc] = $reauthTitles[$reauthPurpose];
+?>
+(function(){
+  // DOM構築後にモーダルを自動オープン
+  document.addEventListener('DOMContentLoaded', function(){
+    openReauthModal(
+      <?= json_encode($reauthPurpose) ?>,
+      <?= json_encode($_SESSION['reauth_extra'] ?? '') ?>,
+      <?= json_encode($rtitle) ?>,
+      <?= json_encode($rdesc) ?>,
+      <?= json_encode($hasPasskey) ?>
+    );
+  });
+})();
+<?php endif; ?>
+</script>
