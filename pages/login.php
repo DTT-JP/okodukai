@@ -3,6 +3,7 @@ $pageTitle  = 'ログイン';
 $base       = appBase();
 $step       = $_GET['step'] ?? 'login';
 $hasPasskey = $_SESSION['login_has_passkey'] ?? false;
+$passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
 ?>
 <style>
 .auth-method-btn{width:100%;padding:.7rem;border-radius:8px;background:var(--surface2);border:1px solid var(--border);
@@ -160,6 +161,12 @@ async function passkeyAuth2FA(){
         rpId: rpId,
       }
     };
+    const ids = <?= json_encode(array_values($passkeyIds)) ?>;
+    const allowCredentials = ids.map(id => {
+      const buf = _base64AnyToArrayBuffer(id);
+      return buf ? { type: 'public-key', id: buf } : null;
+    }).filter(Boolean);
+    if (allowCredentials.length) opts.publicKey.allowCredentials = allowCredentials;
     const asr = await navigator.credentials.get(opts);
     const data = {
       id:    asr.id,
@@ -183,6 +190,20 @@ async function passkeyAuth2FA(){
     };
     st.textContent = msgs[e.name] || ('エラー: ' + (e.message || e.name));
     st.style.color = 'var(--danger)';
+  }
+}
+
+function _base64AnyToArrayBuffer(s){
+  if (!s) return null;
+  try {
+    let n = String(s).replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+    while (n.length % 4) n += '=';
+    const bin = atob(n);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (e) {
+    return null;
   }
 }
 </script>
