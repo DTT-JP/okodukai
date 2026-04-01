@@ -51,6 +51,7 @@ class Auth {
                 return ['success'=>true,'message'=>'記憶済みデバイスのため2段階認証をスキップしました。'];
             }
             $_SESSION['pending_2fa'] = true;
+            $_SESSION['pending_user_salt'] = $user['user_salt'];
             return ['success'=>true,'need_2fa'=>true,
                     'has_passkey'=>$tfm->hasPasskey((int)$user['id']),
                     'passkey_ids'=>$tfm->getCredentialIds((int)$user['id'])];

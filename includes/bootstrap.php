@@ -5,7 +5,7 @@
 
 // 設定ファイル読み込み（Web公開領域外から）
 // 本番環境では実際のパスに変更すること
-$configPath = __DIR__ . '/../config/config.php';
+$configPath = __DIR__ . '/../../../config/config.php';
 if (!file_exists($configPath)) {
     // フォールバック：同ディレクトリ内のconfig
     $configPath = __DIR__ . '/../../config/config.php';

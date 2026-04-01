@@ -51,6 +51,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
         }
         // Step1: パスワードログイン
         else {
+            unset($_SESSION['pending_user_salt']);
             $result = $auth->login(trim($_POST['username'] ?? ''), $_POST['password'] ?? '');
             if ($result['success']) {
                 if (!empty($result['need_2fa'])) {
@@ -343,8 +344,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
     if ($action === 'import_upload') {
         if (!empty($_FILES['csv_file']['tmp_name'])) {
             // 一時ファイルをセッション保存場所へ移動
-            $dest = sys_get_temp_dir().'/kakeibo_import_'.$uid.'_'.time().'.csv';
+            $dest = sys_get_temp_dir().'/kakeibo_import_'.$uid.'_'.bin2hex(random_bytes(16)).'.csv';
             if (move_uploaded_file($_FILES['csv_file']['tmp_name'], $dest)) {
+                @chmod($dest, 0600);
                 $_SESSION['import_tmp_path'] = $dest;
                 $tfm = new TwoFAModel();
                 $hasPasskey = $tfm->hasPasskey($uid);
@@ -409,8 +411,11 @@ function doReauthSuccess(int $uid): never {
 function outputPasswordZip(int $uid, string $username, string $pw): void {
     $data = (new DataModel())->exportAll($uid);
     $ts   = date('YmdHis');
-    $tmp  = sys_get_temp_dir().'/kakeibo_'.$uid.'_'.$ts;
-    mkdir($tmp);
+    $tmp  = sys_get_temp_dir().'/kakeibo_'.$uid.'_'.$ts.'_'.bin2hex(random_bytes(8));
+    if (!mkdir($tmp, 0700)) {
+        http_response_code(500);
+        die('バックアップファイルの作成に失敗しました。');
+    }
     writeCsv($tmp.'/wallets.csv', ['id','type','name','gift_number','is_active'],
         array_map(fn($w)=>[$w['id'],$w['type'],$w['name'],$w['gift_number']??'',$w['is_active']], $data['wallets']));
     writeCsv($tmp.'/categories.csv', ['id','type','name'],
@@ -435,7 +440,8 @@ function outputPasswordZip(int $uid, string $username, string $pw): void {
 
 function writeCsv(string $path, array $headers, array $rows): void {
     $f = fopen($path, 'w'); fputs($f, "\xEF\xBB\xBF"); fputcsv($f, $headers);
-    foreach ($rows as $r) fputcsv($f, $r); fclose($f);
+    foreach ($rows as $r) fputcsv($f, array_map('sanitizeCsvCell', $r));
+    fclose($f);
 }
 
 function outputTransactionsCsv(array $rows, string $fname): void {
@@ -443,8 +449,16 @@ function outputTransactionsCsv(array $rows, string $fname): void {
     header('Content-Disposition: attachment; filename="'.$fname.'.csv"');
     $o = fopen('php://output','w'); fputs($o,"\xEF\xBB\xBF");
     fputcsv($o, ['date','type','amount','wallet','category','description','notes']);
-    foreach ($rows as $r) fputcsv($o, [$r['t_date'],$r['type'],$r['amount'],$r['wallet_name'],$r['cat_name'],$r['description'],$r['notes']]);
+    foreach ($rows as $r) {
+        fputcsv($o, array_map('sanitizeCsvCell', [$r['t_date'],$r['type'],$r['amount'],$r['wallet_name'],$r['cat_name'],$r['description'],$r['notes']]));
+    }
     fclose($o);
+}
+
+function sanitizeCsvCell(mixed $value): string {
+    $v = (string)$value;
+    if ($v !== '' && preg_match('/^[=+\-@]/', ltrim($v))) return "'".$v;
+    return $v;
 }
 
 function parseCsvFile(string $file): array|false {
