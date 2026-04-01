@@ -19,7 +19,7 @@ define('SESSION_LIFETIME', 3600); // 1時間
 
 // アプリケーション設定
 define('APP_NAME', 'お小遣い帳');
-define('APP_VERSION', '1.0.2');
+define('APP_VERSION', '1.0.3');
 
 // タイムゾーン
 date_default_timezone_set('Asia/Tokyo');

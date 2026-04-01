@@ -216,4 +216,10 @@ function _base64AnyToArrayBuffer(s){
     return null;
   }
 }
+
+// 旧UIの「デバイス記憶」チェックボックスが残っている場合は強制除去
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('input[name="remember_device"], #pk-remember-device, #pk-remember-device-hidden')
+    .forEach(el => el.closest('label') ? el.closest('label').remove() : el.remove());
+});
 </script>
