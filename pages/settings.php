@@ -402,6 +402,10 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
   <?php endif; ?>
 </div>
 
+<div style="text-align:center;color:var(--muted);font-size:.76rem;margin-top:1.2rem;opacity:.9">
+  現在のバージョン: v<?= h(APP_VERSION) ?>
+</div>
+
 <script>
 // テーマ：クリックで即時保存・適用
 const THEME_NAMES = {system:'システム連動', dark:'ダーク', light:'ライト'};
