@@ -27,7 +27,11 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
                 $ok = TOTP::verify($totp['secret'], $c) || $tfm->verifyBackupCode($uid2, $c);
             }
             if ($ok) {
+                if (!empty($_POST['remember_device'])) {
+                    Auth::rememberTrustedDevice($uid2, (string)($_SESSION['pending_user_salt'] ?? ''));
+                }
                 unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
+                unset($_SESSION['pending_user_salt']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'コードが正しくありません。';
@@ -42,8 +46,12 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
             $tfm    = new TwoFAModel();
             $pk     = $tfm->findByCredentialAny($credId, $rawId);
             if ($pk && (int)$pk['user_id'] === $uid2) {
+                if (!empty($_POST['remember_device'])) {
+                    Auth::rememberTrustedDevice($uid2, (string)($_SESSION['pending_user_salt'] ?? ''));
+                }
                 $tfm->updateSignCount($pk['credential_id'], ($pk['sign_count'] ?? 0) + 1);
                 unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
+                unset($_SESSION['pending_user_salt']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'パスキー認証に失敗しました。';
@@ -51,6 +59,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
         }
         // Step1: パスワードログイン
         else {
+            unset($_SESSION['pending_user_salt']);
             $result = $auth->login(trim($_POST['username'] ?? ''), $_POST['password'] ?? '');
             if ($result['success']) {
                 if (!empty($result['need_2fa'])) {
