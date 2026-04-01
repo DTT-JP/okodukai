@@ -27,7 +27,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
                 $ok = TOTP::verify($totp['secret'], $c) || $tfm->verifyBackupCode($uid2, $c);
             }
             if ($ok) {
-                unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey']);
+                unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'コードが正しくありません。';
@@ -37,12 +37,13 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
         elseif ($step==='2fa_passkey' && !empty($_SESSION['pending_2fa']) && !empty($_SESSION['user_id'])) {
             $cj     = json_decode($_POST['credential_json'] ?? '{}', true);
             $credId = $cj['id'] ?? '';
+            $rawId  = $cj['rawId'] ?? '';
             $uid2   = (int)$_SESSION['user_id'];
             $tfm    = new TwoFAModel();
-            $pk     = $tfm->findByCredentialId($credId);
+            $pk     = $tfm->findByCredentialAny($credId, $rawId);
             if ($pk && (int)$pk['user_id'] === $uid2) {
-                $tfm->updateSignCount($credId, ($pk['sign_count'] ?? 0) + 1);
-                unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey']);
+                $tfm->updateSignCount($pk['credential_id'], ($pk['sign_count'] ?? 0) + 1);
+                unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'パスキー認証に失敗しました。';
@@ -54,6 +55,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
             if ($result['success']) {
                 if (!empty($result['need_2fa'])) {
                     $_SESSION['login_has_passkey'] = $result['has_passkey'] ?? false;
+                    $_SESSION['login_passkey_ids'] = $result['passkey_ids'] ?? [];
                     redirect('index.php?page=login&step=2fa');
                 }
                 redirect('index.php?page=dashboard');
@@ -195,11 +197,32 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
     if ($action === 'save_passkey_skip') { (new TwoFAModel())->setPasskeySkip2FA($uid,!empty($_POST['passkey_skip_2fa'])); setFlash('success','パスキー設定を保存しました。'); redirect('index.php?page=settings'); }
     if ($action === 'passkey_register_complete') {
         $data = json_decode($_POST['credential_json']??'{}',true); $devName = trim($_POST['device_name']??'デバイス');
-        if (!empty($data['id'])) { $ok=(new TwoFAModel())->savePasskey($uid,$data['id'],$data['response']['publicKey']??json_encode($data),0,$devName); setFlash($ok?'success':'error',$ok?'パスキーを登録しました。':'登録に失敗しました。'); }
+        $credId = trim((string)($data['id'] ?? ''));
+        $rawId  = trim((string)($data['rawId'] ?? ''));
+        $cands  = TwoFAModel::buildCredentialCandidates($credId, $rawId);
+        if (!empty($cands)) {
+            $saveId = end($cands);
+            $ok=(new TwoFAModel())->savePasskey($uid,$saveId,$data['response']['publicKey']??json_encode($data),0,$devName);
+            setFlash($ok?'success':'error',$ok?'パスキーを登録しました。':'登録に失敗しました。');
+        }
         else setFlash('error','パスキーデータが不正です。');
         redirect('index.php?page=settings');
     }
     if ($action === 'delete_passkey') { $ok=(new TwoFAModel())->deletePasskey((int)$_POST['passkey_id'],$uid); setFlash($ok?'success':'error',$ok?'パスキーを削除しました。':'削除に失敗しました。'); redirect('index.php?page=settings'); }
+    if ($action === 'register_trusted_device') {
+        $devName = trim($_POST['trusted_device_name'] ?? '');
+        if ($devName === '') setFlash('error', 'デバイス名を入力してください。');
+        else {
+            $ok = Auth::registerTrustedDevice($uid, $devName);
+            setFlash($ok ? 'success' : 'error', $ok ? '信頼済みデバイスを登録しました。' : '信頼済みデバイスの登録に失敗しました。');
+        }
+        redirect('index.php?page=settings');
+    }
+    if ($action === 'delete_trusted_device') {
+        $ok = (new TrustedDeviceModel())->deleteById((int)($_POST['trusted_device_id'] ?? 0), $uid);
+        setFlash($ok ? 'success' : 'error', $ok ? '信頼済みデバイスを削除しました。' : '削除に失敗しました。');
+        redirect('index.php?page=settings');
+    }
 
     // ================================================
     // 共通再認証フロー
@@ -244,6 +267,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
     if ($action === 'reauth_passkey_verify') {
         $cj     = json_decode($_POST['credential_json'] ?? '{}', true);
         $credId = $cj['id'] ?? '';
+        $rawId  = $cj['rawId'] ?? '';
         // POSTからpurposeとエクスポートパラメータをセッションへ確実に保存
         $purpose = trim($_POST['reauth_purpose'] ?? '');
         if ($purpose === '') $purpose = $_SESSION['reauth_purpose'] ?? '';
@@ -253,7 +277,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
         $_SESSION['reauth_export_period_from'] = trim($_POST['export_period_from'] ?? $_SESSION['reauth_export_period_from'] ?? '');
         $_SESSION['reauth_export_period_to']   = trim($_POST['export_period_to']   ?? $_SESSION['reauth_export_period_to']   ?? '');
 
-        if (!$credId || !Auth::verifyReauthPasskey($credId)) {
+        if ((!$credId && !$rawId) || !Auth::verifyReauthPasskey($credId, $rawId)) {
             setFlash('error', 'パスキー認証に失敗しました。');
             redirect('index.php?page=settings&reauth_step=auth&purpose='.urlencode($purpose));
         }

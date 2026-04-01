@@ -122,3 +122,17 @@ CREATE TABLE IF NOT EXISTS reauth_sessions (
     INDEX idx_user (user_id),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- v5: 信頼済みデバイス（パスキー非対応デバイス向け）
+CREATE TABLE IF NOT EXISTS user_trusted_devices (
+    id              INT AUTO_INCREMENT PRIMARY KEY,
+    user_id         INT NOT NULL,
+    selector        VARCHAR(64) NOT NULL UNIQUE,
+    token_hash      CHAR(64) NOT NULL,
+    device_name_enc TEXT NOT NULL,
+    expires_at      DATETIME NOT NULL,
+    last_used_at    DATETIME DEFAULT NULL,
+    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_user_expires (user_id, expires_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
