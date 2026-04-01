@@ -47,7 +47,7 @@ class Auth {
         $tfm  = new TwoFAModel();
         $totp = $tfm->getTOTP((int)$user['id']);
         if ($totp && $totp['enabled']) {
-            if (self::isTrustedDevice((int)$user['id'])) {
+            if ($tfm->getTrustedDeviceEnabled((int)$user['id']) && self::isTrustedDevice((int)$user['id'])) {
                 return ['success'=>true,'message'=>'記憶済みデバイスのため2段階認証をスキップしました。'];
             }
             $_SESSION['pending_2fa'] = true;

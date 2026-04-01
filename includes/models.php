@@ -474,6 +474,24 @@ class TwoFAModel {
         } catch (Exception $e) {}
     }
 
+    public function getTrustedDeviceEnabled(int $userId): bool {
+        try {
+            $stmt = $this->db->prepare('SELECT trusted_device_enabled FROM user_settings WHERE user_id=?');
+            $stmt->execute([$userId]);
+            $row = $stmt->fetch();
+            return $row ? (bool)$row['trusted_device_enabled'] : false;
+        } catch (Exception $e) { return false; }
+    }
+
+    public function setTrustedDeviceEnabled(int $userId, bool $val): void {
+        try {
+            $this->db->prepare(
+                'INSERT INTO user_settings (user_id,trusted_device_enabled) VALUES (?,?)
+                 ON DUPLICATE KEY UPDATE trusted_device_enabled=?'
+            )->execute([$userId,(int)$val,(int)$val]);
+        } catch (Exception $e) {}
+    }
+
     public function savePasskey(int $userId, string $credId, string $pubKey, int $signCount, string $devName=''): bool {
         $key = Encryption::getSessionKey();
         return $this->db->prepare(

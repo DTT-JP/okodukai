@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
 -- v3: バックアップコード、パスキーのみ許可設定
 ALTER TABLE user_2fa ADD COLUMN IF NOT EXISTS backup_codes_enc TEXT DEFAULT NULL;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS passkey_skip_2fa TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS trusted_device_enabled TINYINT(1) NOT NULL DEFAULT 0;
 
 -- v4: 再認証セッション（削除・エクスポート用）
 CREATE TABLE IF NOT EXISTS reauth_sessions (

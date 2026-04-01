@@ -196,6 +196,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
 
     // ----- パスキー設定 -----
     if ($action === 'save_passkey_skip') { (new TwoFAModel())->setPasskeySkip2FA($uid,!empty($_POST['passkey_skip_2fa'])); setFlash('success','パスキー設定を保存しました。'); redirect('index.php?page=settings'); }
+    if ($action === 'save_trusted_device_enabled') { (new TwoFAModel())->setTrustedDeviceEnabled($uid,!empty($_POST['trusted_device_enabled'])); setFlash('success','信頼済みデバイス設定を保存しました。'); redirect('index.php?page=settings'); }
     if ($action === 'passkey_register_complete') {
         $data = json_decode($_POST['credential_json']??'{}',true); $devName = trim($_POST['device_name']??'デバイス');
         $credId = trim((string)($data['id'] ?? ''));

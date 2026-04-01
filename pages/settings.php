@@ -9,6 +9,7 @@ $passkeys    = $tfm->getPasskeys($uid);
 $trustedDevices = (new TrustedDeviceModel())->getByUser($uid);
 $hasPasskey  = $tfm->hasPasskey($uid);
 $passkeySkip = $tfm->getPasskeySkip2FA($uid);
+$trustedDeviceEnabled = $tfm->getTrustedDeviceEnabled($uid);
 $wm          = new WalletModel();
 $wallets     = $wm->getActive($uid);
 
@@ -200,7 +201,7 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
         <input type="checkbox" name="passkey_skip_2fa" value="1" <?= $passkeySkip?'checked':'' ?>
                style="width:auto;margin-top:.2rem;flex-shrink:0">
         <div>
-          <div style="font-size:.875rem;font-weight:500;margin-bottom:.18rem">パスキーログイン時はTOTPをスキップ</div>
+          <div style="font-size:.875rem;font-weight:500;margin-bottom:.18rem">パスキーでTOTPをスキップする</div>
           <div style="font-size:.75rem;color:var(--muted)">パスキー認証成功後、TOTPコード入力を省略します</div>
         </div>
       </label>
@@ -251,6 +252,22 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
   <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
     パスキーが使えない環境向けに、デバイスを記憶して2段階認証をスキップできます。セキュリティ上はパスキー利用を推奨します。
   </p>
+  <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.8rem;margin-bottom:.9rem">
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="save_trusted_device_enabled">
+      <label style="display:flex;align-items:flex-start;gap:.65rem;cursor:pointer;color:var(--text)">
+        <input type="checkbox" name="trusted_device_enabled" value="1" <?= $trustedDeviceEnabled?'checked':'' ?>
+               style="width:auto;margin-top:.2rem;flex-shrink:0">
+        <div>
+          <div style="font-size:.875rem;font-weight:500;margin-bottom:.18rem">信頼済みデバイス機能を有効化</div>
+          <div style="font-size:.75rem;color:var(--muted)">有効化中のみ、登録済みデバイスで2段階認証をスキップします</div>
+        </div>
+      </label>
+      <button type="submit" class="btn btn-secondary btn-sm" style="margin-top:.6rem">保存</button>
+    </form>
+  </div>
+
   <?php if (!empty($trustedDevices)): ?>
   <div style="margin-bottom:.85rem">
     <?php foreach ($trustedDevices as $td): ?>
