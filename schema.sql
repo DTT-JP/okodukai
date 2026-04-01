@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS user_settings (
 -- v3: バックアップコード、パスキーのみ許可設定
 ALTER TABLE user_2fa ADD COLUMN IF NOT EXISTS backup_codes_enc TEXT DEFAULT NULL;
 ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS passkey_skip_2fa TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE user_settings ADD COLUMN IF NOT EXISTS trusted_device_enabled TINYINT(1) NOT NULL DEFAULT 0;
 
 -- v4: 再認証セッション（削除・エクスポート用）
 CREATE TABLE IF NOT EXISTS reauth_sessions (
@@ -120,5 +121,19 @@ CREATE TABLE IF NOT EXISTS reauth_sessions (
     expires_at DATETIME NOT NULL,
     INDEX idx_token (token),
     INDEX idx_user (user_id),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- v5: 信頼済みデバイス（パスキー非対応デバイス向け）
+CREATE TABLE IF NOT EXISTS user_trusted_devices (
+    id              INT AUTO_INCREMENT PRIMARY KEY,
+    user_id         INT NOT NULL,
+    selector        VARCHAR(64) NOT NULL UNIQUE,
+    token_hash      CHAR(64) NOT NULL,
+    device_name_enc TEXT NOT NULL,
+    expires_at      DATETIME NOT NULL,
+    last_used_at    DATETIME DEFAULT NULL,
+    created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_user_expires (user_id, expires_at),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
