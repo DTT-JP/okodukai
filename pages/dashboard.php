@@ -3,6 +3,7 @@ $pageTitle = 'ダッシュボード';
 $uid  = (int)$_SESSION['user_id'];
 $base = appBase();
 [$year, $month] = getCurrentYearMonth();
+$view = (($_GET['view'] ?? 'monthly') === 'yearly') ? 'yearly' : 'monthly';
 
 $tm         = new TransactionModel();
 $wm         = new WalletModel();
@@ -22,6 +23,21 @@ $totalAssets    = $wm->getTotalAssets($uid);
 $monthEnd = sprintf('%04d-%02d-%02d', $year, $month, cal_days_in_month(CAL_GREGORIAN, $month, $year));
 $monthEndAssets = calcAssetsAt($uid, $monthEnd);
 
+if ($view === 'yearly') {
+    $from = sprintf('%04d-01-01', $year);
+    $to   = sprintf('%04d-12-31', $year);
+    $rows = $tm->getAll($uid, $from, $to);
+    $income = 0; $expense = 0; $byExpCat = []; $byIncCat = [];
+    foreach ($rows as $r) {
+        $cn = $r['cat_name'] ?: 'その他';
+        if ($r['type'] === 'income') { $income += $r['amount']; $byIncCat[$cn] = ($byIncCat[$cn] ?? 0) + $r['amount']; }
+        else                         { $expense += $r['amount']; $byExpCat[$cn] = ($byExpCat[$cn] ?? 0) + $r['amount']; }
+    }
+    arsort($byExpCat); arsort($byIncCat);
+    $summary = ['income'=>$income,'expense'=>$expense,'balance'=>$income-$expense,
+                'by_category'=>$byExpCat,'by_inc_category'=>$byIncCat,'count'=>count($rows)];
+}
+
 // 日別グラフ用ラベル（その月の日数）
 $daysInMonth = cal_days_in_month(CAL_GREGORIAN, $month, $year);
 $dailyLabels = array_map(fn($d) => "{$d}日", range(1, $daysInMonth));
@@ -30,24 +46,41 @@ $dailyExpense = array_values(array_map(fn($d) => $d['expense'], $dailySummary));
 $dailyAssetValues = array_values($dailyAssets);
 
 // 円グラフデータ
-$expCats = array_slice($summary['by_category'],    0, 6, true);
+$expCats = array_slice($summary['by_category'],     0, 6, true);
 $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
+$isCurrentPeriod = ($view === 'monthly') ? $isCurrentMonth : ($year === (int)date('Y'));
+$periodEndAssets = ($view === 'monthly') ? $monthEndAssets : calcAssetsAt($uid, sprintf('%04d-12-31', $year));
+$periodTitle = ($view === 'monthly') ? "{$year}年{$month}月" : "{$year}年";
+$prevYear = $year - 1; $nextYear = $year + 1;
 ?>
 
 <div class="page-header">
   <div class="flex justify-between items-center">
     <div>
       <h1>ダッシュボード</h1>
-      <p><?= $year ?>年<?= $month ?>月のサマリー</p>
+      <p><?= h($periodTitle) ?>のサマリー</p>
     </div>
     <button class="btn btn-primary" data-modal-open="modal-quick-add">＋ 取引追加</button>
   </div>
 </div>
 
+<div style="display:flex;gap:.5rem;justify-content:flex-end;margin-bottom:.65rem">
+  <a class="btn btn-secondary btn-sm" style="<?= $view==='monthly'?'border-color:var(--accent);color:var(--accent)':'' ?>"
+     href="<?= h($base) ?>index.php?page=dashboard&view=monthly&year=<?= $year ?>&month=<?= $month ?>">月間</a>
+  <a class="btn btn-secondary btn-sm" style="<?= $view==='yearly'?'border-color:var(--accent);color:var(--accent)':'' ?>"
+     href="<?= h($base) ?>index.php?page=dashboard&view=yearly&year=<?= $year ?>&month=<?= $month ?>">年間</a>
+</div>
+
 <div class="month-nav">
-  <a href="<?= h($base) ?>index.php?page=dashboard&year=<?= $prev['year'] ?>&month=<?= $prev['month'] ?>">← 前月</a>
-  <h2><?= $year ?>年 <?= $month ?>月</h2>
-  <a href="<?= h($base) ?>index.php?page=dashboard&year=<?= $next['year'] ?>&month=<?= $next['month'] ?>">翌月 →</a>
+  <?php if ($view === 'monthly'): ?>
+    <a href="<?= h($base) ?>index.php?page=dashboard&view=monthly&year=<?= $prev['year'] ?>&month=<?= $prev['month'] ?>">← 前月</a>
+    <h2><?= $year ?>年 <?= $month ?>月</h2>
+    <a href="<?= h($base) ?>index.php?page=dashboard&view=monthly&year=<?= $next['year'] ?>&month=<?= $next['month'] ?>">翌月 →</a>
+  <?php else: ?>
+    <a href="<?= h($base) ?>index.php?page=dashboard&view=yearly&year=<?= $prevYear ?>&month=<?= $month ?>">← 前年</a>
+    <h2><?= $year ?>年</h2>
+    <a href="<?= h($base) ?>index.php?page=dashboard&view=yearly&year=<?= $nextYear ?>&month=<?= $month ?>">翌年 →</a>
+  <?php endif; ?>
 </div>
 
 <!-- サマリーカード 4枚 -->
@@ -68,8 +101,8 @@ $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
     </div>
   </div>
   <div class="card">
-    <div class="card-title"><?= $isCurrentMonth ? '💎 現在の総資産' : '📅 月末時点の資産' ?></div>
-    <?php $disp = $isCurrentMonth ? $totalAssets : $monthEndAssets; ?>
+    <div class="card-title"><?= $isCurrentPeriod ? '💎 現在の総資産' : ($view==='monthly'?'📅 月末時点の資産':'📅 年末時点の資産') ?></div>
+    <?php $disp = $isCurrentPeriod ? $totalAssets : $periodEndAssets; ?>
     <div class="stat-value <?= $disp>=0?'stat-income':'stat-expense' ?>">
       <?= ($disp<0?'-':'').formatMoney(abs($disp)) ?>
     </div>
@@ -95,17 +128,13 @@ $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
           <div style="flex:1;min-width:0">
             <div style="display:flex;justify-content:space-between;font-size:.74rem;margin-bottom:.15rem">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><?= h($cat) ?></span>
-              <span style="color:var(--expense);flex-shrink:0;margin-left:.3rem"><?= round($amt/$expTotal*100,1) ?>%</span>
+              <span style="color:var(--expense);flex-shrink:0;margin-left:.3rem"><?= number_format($amt) ?>円 / <?= number_format($amt/$expTotal*100, 2) ?>%</span>
             </div>
             <div class="progress-bar"><div class="progress-fill pie-bar" data-index="<?= $ei-1 ?>" data-type="exp" style="width:<?= round($amt/$expTotal*100) ?>%"></div></div>
           </div>
         </div>
         <?php endforeach; ?>
       </div>
-    </div>
-    <!-- 横棒グラフ（支出カテゴリ） -->
-    <div style="margin-top:.75rem;height:<?= count($expCats)*28 ?>px;min-height:60px">
-      <canvas id="barExp"></canvas>
     </div>
     <?php endif; ?>
   </div>
@@ -126,17 +155,13 @@ $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
           <div style="flex:1;min-width:0">
             <div style="display:flex;justify-content:space-between;font-size:.74rem;margin-bottom:.15rem">
               <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><?= h($cat) ?></span>
-              <span style="color:var(--income);flex-shrink:0;margin-left:.3rem"><?= round($amt/$incTotal*100,1) ?>%</span>
+              <span style="color:var(--income);flex-shrink:0;margin-left:.3rem"><?= number_format($amt) ?>円 / <?= number_format($amt/$incTotal*100, 2) ?>%</span>
             </div>
             <div class="progress-bar"><div class="progress-fill pie-bar" data-index="<?= $ii-1 ?>" data-type="inc" style="width:<?= round($amt/$incTotal*100) ?>%"></div></div>
           </div>
         </div>
         <?php endforeach; ?>
       </div>
-    </div>
-    <!-- 横棒グラフ（収入カテゴリ） -->
-    <div style="margin-top:.75rem;height:<?= count($incCats)*28 ?>px;min-height:60px">
-      <canvas id="barInc"></canvas>
     </div>
     <?php endif; ?>
   </div>
@@ -145,12 +170,13 @@ $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
 
 <!-- 年間月別推移（棒グラフ＋総資産折れ線） -->
 <div class="card mb-2">
-  <div class="section-title">📅 <?= $year ?>年 月別推移（収入・支出・総資産）</div>
+  <div class="section-title">📅 <?= $year ?>年 月間推移（収入・支出・総資産）</div>
   <div style="position:relative;height:180px;margin-top:.4rem">
     <canvas id="yearChart"></canvas>
   </div>
 </div>
 
+<?php if ($view === 'monthly'): ?>
 <!-- 日別グラフ（棒グラフ＋資産折れ線） -->
 <div class="card mb-2">
   <div class="section-title">📆 <?= $year ?>年<?= $month ?>月 日別推移（支出・収入・資産残高）</div>
@@ -158,6 +184,7 @@ $incCats = array_slice($summary['by_inc_category'], 0, 6, true);
     <canvas id="dailyChart"></canvas>
   </div>
 </div>
+<?php endif; ?>
 
 <?= renderAddModal($wallets, $categories, $today, $year, $month, $base) ?>
 
@@ -219,23 +246,6 @@ new Chart(document.getElementById('pieExp'),{
   },
   options: pieOpts(expTotal)
 });
-// 横棒グラフ（支出カテゴリ）
-new Chart(document.getElementById('barExp'),{
-  type:'bar',
-  data:{
-    labels:<?= json_encode(array_keys($expCats)) ?>,
-    datasets:[{data:<?= json_encode(array_values($expCats)) ?>,
-      backgroundColor:EXP_PALETTE.slice(0,<?= count($expCats) ?>),borderRadius:4}]
-  },
-  options:{
-    indexAxis:'y', responsive:true, maintainAspectRatio:false,
-    plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>` ${fmtYen(ctx.parsed.x)}`}}},
-    scales:{
-      x:{grid:{color:'rgba(128,128,128,.08)'},ticks:{color:'#64748b',font:{size:9},callback:v=>fmtAxis(v)}},
-      y:{grid:{display:false},ticks:{color:'#64748b',font:{size:9}}}
-    }
-  }
-});
 <?php endif; ?>
 
 <?php if (!empty($incCats)): ?>
@@ -248,23 +258,6 @@ new Chart(document.getElementById('pieInc'),{
       backgroundColor:INC_PALETTE.slice(0,<?= count($incCats) ?>),borderWidth:0,hoverOffset:4}]
   },
   options: pieOpts(incTotal)
-});
-// 横棒グラフ（収入カテゴリ）
-new Chart(document.getElementById('barInc'),{
-  type:'bar',
-  data:{
-    labels:<?= json_encode(array_keys($incCats)) ?>,
-    datasets:[{data:<?= json_encode(array_values($incCats)) ?>,
-      backgroundColor:INC_PALETTE.slice(0,<?= count($incCats) ?>),borderRadius:4}]
-  },
-  options:{
-    indexAxis:'y', responsive:true, maintainAspectRatio:false,
-    plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>` ${fmtYen(ctx.parsed.x)}`}}},
-    scales:{
-      x:{grid:{color:'rgba(128,128,128,.08)'},ticks:{color:'#64748b',font:{size:9},callback:v=>fmtAxis(v)}},
-      y:{grid:{display:false},ticks:{color:'#64748b',font:{size:9}}}
-    }
-  }
 });
 <?php endif; ?>
 
@@ -321,6 +314,7 @@ new Chart(document.getElementById('yearChart'),{
   }
 });
 
+<?php if ($view === 'monthly'): ?>
 // ===== 日別棒グラフ＋資産折れ線 =====
 const dailyIncome  = <?= json_encode($dailyIncome) ?>;
 const dailyExpense = <?= json_encode($dailyExpense) ?>;
@@ -383,6 +377,7 @@ new Chart(document.getElementById('dailyChart'),{
     }
   }
 });
+<?php endif; ?>
 
 // 追加モーダル初期フィルタ
 const addModal = document.getElementById('modal-quick-add');

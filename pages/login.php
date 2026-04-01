@@ -3,6 +3,7 @@ $pageTitle  = 'ログイン';
 $base       = appBase();
 $step       = $_GET['step'] ?? 'login';
 $hasPasskey = $_SESSION['login_has_passkey'] ?? false;
+$passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
 ?>
 <style>
 .auth-method-btn{width:100%;padding:.7rem;border-radius:8px;background:var(--surface2);border:1px solid var(--border);
@@ -60,6 +61,10 @@ $hasPasskey = $_SESSION['login_has_passkey'] ?? false;
         <button type="button" class="btn btn-secondary" onclick="showStep(null)">← 戻る</button>
         <button type="submit" class="btn btn-primary" style="flex:1">認証する</button>
       </div>
+      <label style="display:flex;align-items:flex-start;gap:.35rem;font-size:.75rem;color:var(--muted);margin-top:.55rem;line-height:1.4">
+        <input type="checkbox" name="remember_device" value="1" style="margin-top:.15rem">
+        このデバイスを記憶して次回2段階認証をスキップする（非推奨）
+      </label>
     </form>
   </div>
 
@@ -69,9 +74,14 @@ $hasPasskey = $_SESSION['login_has_passkey'] ?? false;
     <form method="POST" action="<?= h($base) ?>index.php?page=login&step=2fa_passkey" id="pk-2fa-form">
       <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
       <input type="hidden" name="credential_json" id="pk-2fa-cred">
+      <input type="hidden" name="remember_device" id="pk-remember-device-hidden" value="0">
     </form>
     <button class="btn btn-primary" style="width:100%;margin-bottom:.55rem" onclick="passkeyAuth2FA()">🔑 パスキーで認証する</button>
     <div id="pk-status" style="font-size:.8rem;color:var(--muted);text-align:center;margin-bottom:.55rem"></div>
+    <label style="display:flex;align-items:flex-start;gap:.35rem;font-size:.75rem;color:var(--muted);margin-bottom:.55rem;line-height:1.4">
+      <input type="checkbox" id="pk-remember-device" value="1" style="margin-top:.15rem">
+      このデバイスを記憶して次回2段階認証をスキップする（非推奨）
+    </label>
     <button type="button" class="btn btn-secondary" style="width:100%" onclick="showStep(null)">← 戻る</button>
   </div>
 
@@ -160,6 +170,12 @@ async function passkeyAuth2FA(){
         rpId: rpId,
       }
     };
+    const ids = <?= json_encode(array_values($passkeyIds)) ?>;
+    const allowCredentials = ids.map(id => {
+      const buf = _base64AnyToArrayBuffer(id);
+      return buf ? { type: 'public-key', id: buf } : null;
+    }).filter(Boolean);
+    if (allowCredentials.length) opts.publicKey.allowCredentials = allowCredentials;
     const asr = await navigator.credentials.get(opts);
     const data = {
       id:    asr.id,
@@ -173,6 +189,7 @@ async function passkeyAuth2FA(){
       type: asr.type,
     };
     document.getElementById('pk-2fa-cred').value = JSON.stringify(data);
+    document.getElementById('pk-remember-device-hidden').value = document.getElementById('pk-remember-device')?.checked ? '1' : '0';
     document.getElementById('pk-2fa-form').submit();
   } catch(e) {
     const msgs = {
@@ -183,6 +200,20 @@ async function passkeyAuth2FA(){
     };
     st.textContent = msgs[e.name] || ('エラー: ' + (e.message || e.name));
     st.style.color = 'var(--danger)';
+  }
+}
+
+function _base64AnyToArrayBuffer(s){
+  if (!s) return null;
+  try {
+    let n = String(s).replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+    while (n.length % 4) n += '=';
+    const bin = atob(n);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (e) {
+    return null;
   }
 }
 </script>

@@ -5,6 +5,8 @@
  */
 class Auth {
     private PDO $db;
+    private const TRUSTED_DEVICE_COOKIE = 'okodukai_trusted_device';
+    private const TRUSTED_DEVICE_TTL    = 2592000; // 30 days
     public function __construct() { $this->db = Database::getInstance(); }
 
     public function register(string $username, string $password): array {
@@ -45,9 +47,14 @@ class Auth {
         $tfm  = new TwoFAModel();
         $totp = $tfm->getTOTP((int)$user['id']);
         if ($totp && $totp['enabled']) {
+            if (self::isTrustedDevice((int)$user['id'], (string)$user['user_salt'])) {
+                return ['success'=>true,'message'=>'記憶済みデバイスのため2段階認証をスキップしました。'];
+            }
             $_SESSION['pending_2fa'] = true;
+            $_SESSION['pending_user_salt'] = $user['user_salt'];
             return ['success'=>true,'need_2fa'=>true,
-                    'has_passkey'=>$tfm->hasPasskey((int)$user['id'])];
+                    'has_passkey'=>$tfm->hasPasskey((int)$user['id']),
+                    'passkey_ids'=>$tfm->getCredentialIds((int)$user['id'])];
         }
         return ['success'=>true,'message'=>'ログインしました。'];
     }
@@ -88,16 +95,57 @@ class Auth {
     }
 
     /** 再認証: パスキー (credential_id一致かつ同一user) */
-    public static function verifyReauthPasskey(string $credentialId): bool {
+    public static function verifyReauthPasskey(string $credentialId, string $rawId = ''): bool {
         $uid = (int)($_SESSION['user_id']??0);
         if (!$uid) return false;
         $tfm = new TwoFAModel();
-        $pk  = $tfm->findByCredentialId($credentialId);
+        $pk  = $tfm->findByCredentialAny($credentialId, $rawId);
         if ($pk && (int)$pk['user_id']===$uid) {
-            $tfm->updateSignCount($credentialId, ($pk['sign_count']??0)+1);
+            $tfm->updateSignCount($pk['credential_id'], ($pk['sign_count']??0)+1);
             return true;
         }
         return false;
+    }
+
+    public static function rememberTrustedDevice(int $userId, string $userSalt): void {
+        if ($userId <= 0 || $userSalt === '') return;
+        $exp = time() + self::TRUSTED_DEVICE_TTL;
+        $ua  = hash('sha256', $_SERVER['HTTP_USER_AGENT'] ?? '');
+        $payload = $userId . '.' . $exp . '.' . $ua;
+        $sig = hash_hmac('sha256', $payload, SYSTEM_ENCRYPTION_KEY . $userSalt);
+        $token = $payload . '.' . $sig;
+        setcookie(self::TRUSTED_DEVICE_COOKIE, $token, [
+            'expires'  => $exp,
+            'path'     => '/',
+            'secure'   => !empty($_SERVER['HTTPS']),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+
+    public static function clearTrustedDevice(): void {
+        setcookie(self::TRUSTED_DEVICE_COOKIE, '', [
+            'expires'  => time() - 3600,
+            'path'     => '/',
+            'secure'   => !empty($_SERVER['HTTPS']),
+            'httponly' => true,
+            'samesite' => 'Lax',
+        ]);
+    }
+
+    public static function isTrustedDevice(int $userId, string $userSalt): bool {
+        $raw = $_COOKIE[self::TRUSTED_DEVICE_COOKIE] ?? '';
+        if (!$raw || $userId <= 0 || $userSalt === '') return false;
+        $parts = explode('.', $raw);
+        if (count($parts) !== 4) return false;
+        [$uidRaw, $expRaw, $uaRaw, $sigRaw] = $parts;
+        if (!ctype_digit($uidRaw) || !ctype_digit($expRaw)) return false;
+        if ((int)$uidRaw !== $userId || (int)$expRaw < time()) return false;
+        $ua = hash('sha256', $_SERVER['HTTP_USER_AGENT'] ?? '');
+        if (!hash_equals($ua, $uaRaw)) return false;
+        $payload = $uidRaw . '.' . $expRaw . '.' . $uaRaw;
+        $calcSig = hash_hmac('sha256', $payload, SYSTEM_ENCRYPTION_KEY . $userSalt);
+        return hash_equals($calcSig, $sigRaw);
     }
 
     private function createDefaults(int $uid, string $pw, string $salt): void {
