@@ -27,11 +27,7 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
                 $ok = TOTP::verify($totp['secret'], $c) || $tfm->verifyBackupCode($uid2, $c);
             }
             if ($ok) {
-                if (!empty($_POST['remember_device'])) {
-                    Auth::rememberTrustedDevice($uid2, (string)($_SESSION['pending_user_salt'] ?? ''));
-                }
                 unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
-                unset($_SESSION['pending_user_salt']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'コードが正しくありません。';
@@ -46,12 +42,8 @@ if ($_SERVER['REQUEST_METHOD']==='POST' && $isPublic) {
             $tfm    = new TwoFAModel();
             $pk     = $tfm->findByCredentialAny($credId, $rawId);
             if ($pk && (int)$pk['user_id'] === $uid2) {
-                if (!empty($_POST['remember_device'])) {
-                    Auth::rememberTrustedDevice($uid2, (string)($_SESSION['pending_user_salt'] ?? ''));
-                }
                 $tfm->updateSignCount($pk['credential_id'], ($pk['sign_count'] ?? 0) + 1);
                 unset($_SESSION['pending_2fa'], $_SESSION['login_has_passkey'], $_SESSION['login_passkey_ids']);
-                unset($_SESSION['pending_user_salt']);
                 redirect('index.php?page=dashboard');
             } else {
                 $error = 'パスキー認証に失敗しました。';
@@ -218,6 +210,20 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
         redirect('index.php?page=settings');
     }
     if ($action === 'delete_passkey') { $ok=(new TwoFAModel())->deletePasskey((int)$_POST['passkey_id'],$uid); setFlash($ok?'success':'error',$ok?'パスキーを削除しました。':'削除に失敗しました。'); redirect('index.php?page=settings'); }
+    if ($action === 'register_trusted_device') {
+        $devName = trim($_POST['trusted_device_name'] ?? '');
+        if ($devName === '') setFlash('error', 'デバイス名を入力してください。');
+        else {
+            $ok = Auth::registerTrustedDevice($uid, $devName);
+            setFlash($ok ? 'success' : 'error', $ok ? '信頼済みデバイスを登録しました。' : '信頼済みデバイスの登録に失敗しました。');
+        }
+        redirect('index.php?page=settings');
+    }
+    if ($action === 'delete_trusted_device') {
+        $ok = (new TrustedDeviceModel())->deleteById((int)($_POST['trusted_device_id'] ?? 0), $uid);
+        setFlash($ok ? 'success' : 'error', $ok ? '信頼済みデバイスを削除しました。' : '削除に失敗しました。');
+        redirect('index.php?page=settings');
+    }
 
     // ================================================
     // 共通再認証フロー

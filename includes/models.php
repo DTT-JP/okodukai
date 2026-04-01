@@ -387,7 +387,7 @@ class DataModel {
     }
 
     public function deleteAllData(int $userId): void {
-        foreach (['transactions','wallets','categories','user_2fa','user_passkeys','user_settings'] as $tbl) {
+        foreach (['transactions','wallets','categories','user_2fa','user_passkeys','user_settings','user_trusted_devices'] as $tbl) {
             $this->db->prepare("DELETE FROM $tbl WHERE user_id=?")->execute([$userId]);
         }
     }
@@ -540,6 +540,71 @@ class TwoFAModel {
 
     public function updateSignCount(string $credId, int $count): void {
         $this->db->prepare('UPDATE user_passkeys SET sign_count=?,last_used_at=NOW() WHERE credential_id=?')->execute([$count,$credId]);
+    }
+}
+
+/**
+ * 信頼済みデバイス（2FAスキップ用）モデル
+ */
+class TrustedDeviceModel {
+    private PDO $db;
+    public function __construct() {
+        $this->db = Database::getInstance();
+        $this->ensureTable();
+    }
+
+    private function ensureTable(): void {
+        $this->db->exec(
+            'CREATE TABLE IF NOT EXISTS user_trusted_devices (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                user_id INT NOT NULL,
+                selector VARCHAR(64) NOT NULL,
+                token_hash CHAR(64) NOT NULL,
+                device_name_enc TEXT NOT NULL,
+                expires_at DATETIME NOT NULL,
+                last_used_at DATETIME NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE KEY uk_selector (selector),
+                KEY idx_user (user_id),
+                CONSTRAINT fk_utd_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4'
+        );
+    }
+
+    public function create(int $userId, string $selector, string $tokenHash, string $deviceName, string $expiresAt): bool {
+        $key = Encryption::getSessionKey();
+        return $this->db->prepare(
+            'INSERT INTO user_trusted_devices (user_id,selector,token_hash,device_name_enc,expires_at) VALUES (?,?,?,?,?)'
+        )->execute([$userId, $selector, $tokenHash, Encryption::encrypt($deviceName, $key), $expiresAt]);
+    }
+
+    public function findValidBySelector(int $userId, string $selector): ?array {
+        $stmt = $this->db->prepare(
+            'SELECT * FROM user_trusted_devices WHERE user_id=? AND selector=? AND expires_at > NOW() LIMIT 1'
+        );
+        $stmt->execute([$userId, $selector]);
+        return $stmt->fetch() ?: null;
+    }
+
+    public function touch(int $id): void {
+        $this->db->prepare('UPDATE user_trusted_devices SET last_used_at=NOW() WHERE id=?')->execute([$id]);
+    }
+
+    public function getByUser(int $userId): array {
+        $key = Encryption::getSessionKey();
+        $stmt = $this->db->prepare(
+            'SELECT id,selector,device_name_enc,expires_at,last_used_at,created_at
+             FROM user_trusted_devices WHERE user_id=? ORDER BY created_at DESC'
+        );
+        $stmt->execute([$userId]);
+        return array_map(function($r) use ($key) {
+            $r['device_name'] = Encryption::decrypt($r['device_name_enc'], $key);
+            return $r;
+        }, $stmt->fetchAll());
+    }
+
+    public function deleteById(int $id, int $userId): bool {
+        return $this->db->prepare('DELETE FROM user_trusted_devices WHERE id=? AND user_id=?')->execute([$id, $userId]);
     }
 }
 

@@ -6,6 +6,7 @@ $username    = $_SESSION['username'] ?? '';
 $tfm         = new TwoFAModel();
 $totpInfo    = $tfm->getTOTP($uid);
 $passkeys    = $tfm->getPasskeys($uid);
+$trustedDevices = (new TrustedDeviceModel())->getByUser($uid);
 $hasPasskey  = $tfm->hasPasskey($uid);
 $passkeySkip = $tfm->getPasskeySkip2FA($uid);
 $wm          = new WalletModel();
@@ -244,6 +245,46 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
   </form>
 </div>
 
+<!-- 信頼済みデバイス（非推奨） -->
+<div class="settings-section">
+  <h3>🧩 パスキー非対応デバイス向け（非推奨）</h3>
+  <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
+    パスキーが使えない環境向けに、デバイスを記憶して2段階認証をスキップできます。セキュリティ上はパスキー利用を推奨します。
+  </p>
+  <?php if (!empty($trustedDevices)): ?>
+  <div style="margin-bottom:.85rem">
+    <?php foreach ($trustedDevices as $td): ?>
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:.5rem 0;border-bottom:1px solid var(--border);gap:.5rem;flex-wrap:wrap">
+      <div>
+        <div style="font-size:.875rem">🖥️ <?= h($td['device_name']) ?></div>
+        <div style="font-size:.72rem;color:var(--muted)">
+          登録: <?= h(date('Y/m/d', strtotime($td['created_at']))) ?>
+          <?= $td['last_used_at'] ? ' / 最終使用: '.h(date('Y/m/d', strtotime($td['last_used_at']))) : '' ?>
+          / 期限: <?= h(date('Y/m/d', strtotime($td['expires_at']))) ?>
+        </div>
+      </div>
+      <form method="POST" action="<?= h($base) ?>index.php?page=settings" onsubmit="return confirm('信頼済みデバイスを削除しますか？')">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+        <input type="hidden" name="action" value="delete_trusted_device">
+        <input type="hidden" name="trusted_device_id" value="<?= (int)$td['id'] ?>">
+        <button type="submit" class="btn btn-danger btn-sm">削除</button>
+      </form>
+    </div>
+    <?php endforeach; ?>
+  </div>
+  <?php endif; ?>
+
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="register_trusted_device">
+    <div class="form-group">
+      <label>デバイス名</label>
+      <input type="text" name="trusted_device_name" id="trusted-device-name" maxlength="80" placeholder="自動取得中..." style="max-width:320px" required>
+    </div>
+    <button type="submit" class="btn btn-secondary btn-sm">＋ このデバイスを登録</button>
+  </form>
+</div>
+
 <!-- データエクスポート -->
 <div class="settings-section">
   <h3>📤 データエクスポート</h3>
@@ -453,23 +494,39 @@ document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{
   }
 })();
 
-// デバイス名自動取得
-(function(){
-  const inp = document.getElementById('passkey-device-name');
-  if(!inp) return;
-  const ua = navigator.userAgent;
-  let name = '';
-  if      (/iPhone/.test(ua))    name='iPhone';
-  else if (/iPad/.test(ua))      name='iPad';
-  else if (/Android/.test(ua))   name='Android';
-  else if (/Macintosh/.test(ua)) name='Mac';
-  else if (/Windows/.test(ua))   name='Windows PC';
-  else if (/Linux/.test(ua))     name='Linux';
-  if (navigator.userAgentData?.getHighEntropyValues) {
-    navigator.userAgentData.getHighEntropyValues(['model','platform'])
-      .then(v=>{ inp.value=v.model||v.platform||name||'デバイス'; })
-      .catch(()=>{ inp.value=name||'デバイス'; });
-  } else { inp.value=name||'デバイス'; }
+// デバイス名自動取得（OS名だけでなく機種名を優先）
+(async function(){
+  const passkeyInp = document.getElementById('passkey-device-name');
+  const trustedInp = document.getElementById('trusted-device-name');
+  if (!passkeyInp && !trustedInp) return;
+
+  const ua = navigator.userAgent || '';
+  let os = '';
+  if      (/iPhone/.test(ua))    os='iPhone';
+  else if (/iPad/.test(ua))      os='iPad';
+  else if (/Android/.test(ua))   os='Android';
+  else if (/Macintosh/.test(ua)) os='Mac';
+  else if (/Windows/.test(ua))   os='Windows';
+  else if (/Linux/.test(ua))     os='Linux';
+  else os='デバイス';
+
+  let model = '';
+  try {
+    if (navigator.userAgentData?.getHighEntropyValues) {
+      const v = await navigator.userAgentData.getHighEntropyValues(['model','platform']);
+      model = (v.model || '').trim();
+      if (!os && v.platform) os = v.platform;
+    }
+  } catch (e) {}
+
+  // Android等で userAgentData model が空の場合、UAから簡易推定
+  if (!model) {
+    const m = ua.match(/Android\s[\d.]+;\s*([^;)]+)[;)]/i);
+    if (m && m[1]) model = m[1].trim();
+  }
+  const name = model ? `${model} (${os})` : os;
+  if (passkeyInp && !passkeyInp.value) passkeyInp.value = name;
+  if (trustedInp && !trustedInp.value) trustedInp.value = name;
 })();
 
 // パスキー登録（Firefox+Android対応版）
