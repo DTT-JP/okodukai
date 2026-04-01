@@ -341,6 +341,14 @@ class DataModel {
     private PDO $db;
     public function __construct() { $this->db = Database::getInstance(); }
 
+    private function normalizeImportDate(string $date): ?string {
+        $date = str_replace('/', '-', trim($date));
+        if ($date === '') return null;
+        $dt = DateTime::createFromFormat('Y-m-d', $date);
+        if (!$dt || $dt->format('Y-m-d') !== $date) return null;
+        return $date;
+    }
+
     public function exportAll(int $userId): array {
         return [
             'wallets'      => (new WalletModel())->getAll($userId),
@@ -355,7 +363,7 @@ class DataModel {
         $wMap = array_column($wallets,'id','name'); $cMap = array_column($categories,'id','name');
         $ok = 0; $err = 0;
         foreach ($rows as $r) {
-            $date   = str_replace('/', '-', trim($r['date'] ?? $r['t_date'] ?? ''));
+            $date   = $this->normalizeImportDate($r['date'] ?? $r['t_date'] ?? '');
             $type   = trim($r['type'] ?? '');
             $amount = (int)str_replace([',','¥',' '], '', $r['amount'] ?? '0');
             $desc   = trim($r['description'] ?? $r['内容'] ?? '');
@@ -363,6 +371,7 @@ class DataModel {
             $wName  = trim($r['wallet'] ?? $r['ウォレット'] ?? '');
             $cName  = trim($r['category'] ?? $r['カテゴリ'] ?? '');
             if ($type==='収入') $type='income'; elseif ($type==='支出') $type='expense';
+            if ($wName === '' || $cName === '') { $err++; continue; }
             if (!in_array($type,['income','expense'],true)||!$amount||!$date){$err++;continue;}
             if (!isset($wMap[$wName])) {
                 $wm->create($userId,'cash',$wName);
