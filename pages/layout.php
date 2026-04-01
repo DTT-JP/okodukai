@@ -3,6 +3,10 @@
 // チラつき防止：PHPでテーマを確定してhtmlタグに埋め込む
 $serverTheme = $_SESSION['theme'] ?? 'system';
 $htmlTheme   = ($serverTheme === 'system') ? 'dark' : $serverTheme;
+$reauthPasskeyIds = [];
+if (!empty($_SESSION['user_id'])) {
+  try { $reauthPasskeyIds = (new TwoFAModel())->getCredentialIds((int)$_SESSION['user_id']); } catch (Exception $e) {}
+}
 ?>
 <html lang="ja" data-theme="<?= h($htmlTheme) ?>">
 <head>
@@ -584,15 +588,19 @@ async function execPasskeyReauth(){
   try {
     const ch   = crypto.getRandomValues(new Uint8Array(32));
     const rpId = window.location.hostname;
-    const asr  = await navigator.credentials.get({
-      publicKey: {
-        challenge: ch,
-        timeout: 120000,
-        userVerification: 'preferred',
-        rpId: rpId,
-        // allowCredentials 未指定 = 登録済み全パスキーを許可（Conditional UI）
-      }
-    });
+    const publicKey = {
+      challenge: ch,
+      timeout: 120000,
+      userVerification: 'preferred',
+      rpId: rpId,
+    };
+    const ids = <?= json_encode(array_values($reauthPasskeyIds)) ?>;
+    const allowCredentials = ids.map(id => {
+      const buf = _base64AnyToArrayBuffer(id);
+      return buf ? { type: 'public-key', id: buf } : null;
+    }).filter(Boolean);
+    if (allowCredentials.length) publicKey.allowCredentials = allowCredentials;
+    const asr  = await navigator.credentials.get({ publicKey });
     const data = {
       id:    asr.id,
       rawId: _bufToBase64(asr.rawId),
@@ -629,6 +637,20 @@ function _bufToBase64(buf) {
   for (let i = 0; i < bytes.length; i += cs)
     bin += String.fromCharCode.apply(null, bytes.subarray(i, i + cs));
   return btoa(bin);
+}
+
+function _base64AnyToArrayBuffer(s) {
+  if (!s) return null;
+  try {
+    let n = String(s).replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+    while (n.length % 4) n += '=';
+    const bin = atob(n);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch (e) {
+    return null;
+  }
 }
 
 /* ===== モーダル ===== */

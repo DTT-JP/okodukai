@@ -47,7 +47,8 @@ class Auth {
         if ($totp && $totp['enabled']) {
             $_SESSION['pending_2fa'] = true;
             return ['success'=>true,'need_2fa'=>true,
-                    'has_passkey'=>$tfm->hasPasskey((int)$user['id'])];
+                    'has_passkey'=>$tfm->hasPasskey((int)$user['id']),
+                    'passkey_ids'=>$tfm->getCredentialIds((int)$user['id'])];
         }
         return ['success'=>true,'message'=>'ログインしました。'];
     }
@@ -88,13 +89,13 @@ class Auth {
     }
 
     /** 再認証: パスキー (credential_id一致かつ同一user) */
-    public static function verifyReauthPasskey(string $credentialId): bool {
+    public static function verifyReauthPasskey(string $credentialId, string $rawId = ''): bool {
         $uid = (int)($_SESSION['user_id']??0);
         if (!$uid) return false;
         $tfm = new TwoFAModel();
-        $pk  = $tfm->findByCredentialId($credentialId);
+        $pk  = $tfm->findByCredentialAny($credentialId, $rawId);
         if ($pk && (int)$pk['user_id']===$uid) {
-            $tfm->updateSignCount($credentialId, ($pk['sign_count']??0)+1);
+            $tfm->updateSignCount($pk['credential_id'], ($pk['sign_count']??0)+1);
             return true;
         }
         return false;
