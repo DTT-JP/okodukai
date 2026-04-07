@@ -61,10 +61,6 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
         <button type="button" class="btn btn-secondary" onclick="showStep(null)">← 戻る</button>
         <button type="submit" class="btn btn-primary" style="flex:1">認証する</button>
       </div>
-      <label style="display:flex;align-items:flex-start;gap:.35rem;font-size:.75rem;color:var(--muted);margin-top:.55rem;line-height:1.4">
-        <input type="checkbox" name="remember_device" value="1" style="margin-top:.15rem">
-        このデバイスを記憶して次回2段階認証をスキップする（非推奨）
-      </label>
     </form>
   </div>
 
@@ -74,14 +70,9 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
     <form method="POST" action="<?= h($base) ?>index.php?page=login&step=2fa_passkey" id="pk-2fa-form">
       <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
       <input type="hidden" name="credential_json" id="pk-2fa-cred">
-      <input type="hidden" name="remember_device" id="pk-remember-device-hidden" value="0">
     </form>
     <button class="btn btn-primary" style="width:100%;margin-bottom:.55rem" onclick="passkeyAuth2FA()">🔑 パスキーで認証する</button>
     <div id="pk-status" style="font-size:.8rem;color:var(--muted);text-align:center;margin-bottom:.55rem"></div>
-    <label style="display:flex;align-items:flex-start;gap:.35rem;font-size:.75rem;color:var(--muted);margin-bottom:.55rem;line-height:1.4">
-      <input type="checkbox" id="pk-remember-device" value="1" style="margin-top:.15rem">
-      このデバイスを記憶して次回2段階認証をスキップする（非推奨）
-    </label>
     <button type="button" class="btn btn-secondary" style="width:100%" onclick="showStep(null)">← 戻る</button>
   </div>
 
@@ -189,7 +180,6 @@ async function passkeyAuth2FA(){
       type: asr.type,
     };
     document.getElementById('pk-2fa-cred').value = JSON.stringify(data);
-    document.getElementById('pk-remember-device-hidden').value = document.getElementById('pk-remember-device')?.checked ? '1' : '0';
     document.getElementById('pk-2fa-form').submit();
   } catch(e) {
     const msgs = {
@@ -217,9 +207,4 @@ function _base64AnyToArrayBuffer(s){
   }
 }
 
-// 旧UIの「デバイス記憶」チェックボックスが残っている場合は強制除去
-document.addEventListener('DOMContentLoaded', () => {
-  document.querySelectorAll('input[name="remember_device"], #pk-remember-device, #pk-remember-device-hidden')
-    .forEach(el => el.closest('label') ? el.closest('label').remove() : el.remove());
-});
 </script>
