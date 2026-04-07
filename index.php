@@ -317,6 +317,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && !$isPublic) {
         redirect('index.php?page=settings');
     }
 
+    // パスワード変更（再認証後）
+    if ($action === 'change_password') {
+        $newPw  = (string)($_POST['new_password'] ?? '');
+        $newPw2 = (string)($_POST['new_password_confirm'] ?? '');
+        if (($_SESSION['reauth_ok'] ?? '') !== 'password_change') {
+            setFlash('error', '認証の有効期限が切れました。再度認証してください。');
+            redirect('index.php?page=settings');
+        }
+        if ($newPw !== $newPw2) {
+            setFlash('error', '確認用パスワードが一致しません。');
+            redirect('index.php?page=settings&reauth_done=password_change');
+        }
+        $res = Auth::changePasswordWithReencrypt($uid, $newPw);
+        setFlash($res['success'] ? 'success' : 'error', $res['message']);
+        unset($_SESSION['reauth_purpose'], $_SESSION['reauth_extra'], $_SESSION['reauth_method'],
+              $_SESSION['reauth_ok'], $_SESSION['reauth_ok_time']);
+        redirect('index.php?page=settings');
+    }
+
     // 通常CSV エクスポート（認証不要: ウォレット別・期間別は認証必要に変更）
     if ($action === 'export_csv_direct') {
         // 認証不要の全件エクスポート（将来用）
@@ -402,6 +421,9 @@ function doReauthSuccess(int $uid): never {
 
         case 'delete_all':
             redirect('index.php?page=settings&reauth_done=delete_all');
+
+        case 'password_change':
+            redirect('index.php?page=settings&reauth_done=password_change');
 
         default:
             redirect('index.php?page=settings');
