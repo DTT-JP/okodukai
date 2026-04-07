@@ -72,7 +72,10 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
   <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.85rem;margin-bottom:.8rem">
     <div style="font-size:.8rem;color:var(--muted);margin-bottom:.45rem">パスワード強度チェッカー（入力内容は送信されません）</div>
     <div class="form-group" style="margin-bottom:.5rem">
-      <input type="password" id="pw-checker" placeholder="強度確認用パスワードを入力" autocomplete="off" style="max-width:360px">
+      <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+        <input type="password" id="pw-checker" placeholder="強度確認用パスワードを入力" autocomplete="off" style="max-width:360px">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('pw-checker', this)">表示</button>
+      </div>
     </div>
     <div style="display:flex;align-items:center;gap:.5rem;margin-bottom:.4rem;max-width:360px">
       <div style="flex:1;height:8px;background:var(--surface);border:1px solid var(--border);border-radius:99px;overflow:hidden">
@@ -80,7 +83,10 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
       </div>
       <span id="pw-checker-label" style="font-size:.78rem;color:var(--muted);min-width:78px">未入力</span>
     </div>
-    <button type="button" class="btn btn-secondary btn-sm" onclick="generateStrongPasswordFor('pw-checker')">🎲 強力なパスワードを生成</button>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="generateStrongPasswordFor('pw-checker')">🎲 強力なパスワードを生成</button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="copyPasswordValue('pw-checker')">📋 現在のPWをコピー</button>
+    </div>
   </div>
   <?php if ($has2fa || $hasPasskey): ?>
   <button class="btn btn-primary btn-sm"
@@ -101,7 +107,10 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
       <input type="hidden" name="action" value="change_password">
       <div class="form-group">
         <label>新しいパスワード（8文字以上）</label>
-        <input type="password" name="new_password" id="new-password" required minlength="8" autocomplete="new-password">
+        <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+          <input type="password" name="new_password" id="new-password" required minlength="8" autocomplete="new-password">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('new-password', this)">表示</button>
+        </div>
       </div>
       <div style="display:flex;align-items:center;gap:.5rem;margin:-.2rem 0 .6rem;max-width:360px">
         <div style="flex:1;height:8px;background:var(--surface);border:1px solid var(--border);border-radius:99px;overflow:hidden">
@@ -109,10 +118,16 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
         </div>
         <span id="new-password-label" style="font-size:.78rem;color:var(--muted);min-width:78px">未入力</span>
       </div>
-      <button type="button" class="btn btn-secondary btn-sm" style="margin-bottom:.7rem" onclick="generateStrongPasswordFor('new-password')">🎲 強力なパスワードを生成</button>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.7rem">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="generateStrongPasswordFor('new-password')">🎲 強力なパスワードを生成</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="copyPasswordValue('new-password')">📋 現在のPWをコピー</button>
+      </div>
       <div class="form-group">
         <label>新しいパスワード（確認）</label>
-        <input type="password" name="new_password_confirm" required minlength="8" autocomplete="new-password">
+        <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+          <input type="password" name="new_password_confirm" id="new-password-confirm" required minlength="8" autocomplete="new-password">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('new-password-confirm', this)">表示</button>
+        </div>
       </div>
       <div class="flex gap-sm">
         <button type="submit" class="btn btn-primary btn-sm">保存する</button>
@@ -525,6 +540,13 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
 </div>
 
 <script>
+function togglePw(id, btn){
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.type = (el.type === 'password') ? 'text' : 'password';
+  if (btn) btn.textContent = (el.type === 'password') ? '表示' : '非表示';
+}
+
 function evaluatePasswordStrength(pw){
   let score = 0;
   if (!pw) return {score:0,label:'未入力',color:'var(--muted)'};
@@ -568,6 +590,14 @@ function generateStrongPasswordFor(inputId){
   inp.focus();
   inp.select();
   if (navigator.clipboard?.writeText) navigator.clipboard.writeText(out).catch(()=>{});
+}
+
+function copyPasswordValue(inputId){
+  const inp = document.getElementById(inputId);
+  if (!inp || !inp.value) { alert('コピーするパスワードがありません。'); return; }
+  navigator.clipboard.writeText(inp.value)
+    .then(()=>alert('パスワードをコピーしました。'))
+    .catch(()=>alert('コピーに失敗しました。'));
 }
 
 bindPasswordStrength('pw-checker', 'pw-checker-meter', 'pw-checker-label');

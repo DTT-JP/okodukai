@@ -107,7 +107,10 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
     </div>
     <div class="form-group">
       <label>パスワード</label>
-      <input type="password" name="password" required autocomplete="current-password">
+      <div style="display:flex;gap:.45rem;align-items:center">
+        <input type="password" id="login-password" name="password" required autocomplete="current-password">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('login-password', this)">表示</button>
+      </div>
     </div>
     <button type="submit" class="btn btn-primary full-width">ログイン</button>
   </form>
@@ -120,6 +123,13 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
 </div>
 
 <script>
+function togglePw(id, btn){
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.type = (el.type === 'password') ? 'text' : 'password';
+  btn.textContent = (el.type === 'password') ? '表示' : '非表示';
+}
+
 function showStep(s){
   ['totp','passkey','backup'].forEach(n=>{
     const el = document.getElementById('step-'+n);
