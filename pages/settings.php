@@ -63,6 +63,81 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
   <div id="theme-save-status" style="margin-top:.55rem;font-size:.78rem;color:var(--income);min-height:1.2em"></div>
 </div>
 
+<!-- アカウント設定 -->
+<div class="settings-section">
+  <h3>👤 アカウント設定</h3>
+  <div style="font-size:.85rem;color:var(--muted);margin-bottom:.8rem">
+    ユーザー名: <strong style="color:var(--text)"><?= h($username) ?></strong>
+  </div>
+  <div style="background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:.85rem;margin-bottom:.8rem">
+    <div style="font-size:.8rem;color:var(--muted);margin-bottom:.45rem">パスワード強度チェッカー（入力内容は送信されません）</div>
+    <div class="form-group" style="margin-bottom:.5rem">
+      <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+        <input type="password" id="pw-checker" placeholder="強度確認用パスワードを入力" autocomplete="off" style="max-width:360px">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('pw-checker', this)">表示</button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:.5rem;margin-bottom:.4rem;max-width:360px">
+      <div style="flex:1;height:8px;background:var(--surface);border:1px solid var(--border);border-radius:99px;overflow:hidden">
+        <div id="pw-checker-meter" style="height:100%;width:0%;background:var(--danger);transition:width .15s"></div>
+      </div>
+      <span id="pw-checker-label" style="font-size:.78rem;color:var(--muted);min-width:78px">未入力</span>
+    </div>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+      <button type="button" class="btn btn-secondary btn-sm" onclick="generateStrongPasswordFor('pw-checker')">🎲 強力なパスワードを生成</button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="copyPasswordValue('pw-checker')">📋 現在のPWをコピー</button>
+    </div>
+  </div>
+  <?php if ($has2fa || $hasPasskey): ?>
+  <button class="btn btn-primary btn-sm"
+          onclick="openReauthModal('password_change','','🔐 パスワード変更の認証','パスワード変更のために認証してください。',<?= json_encode($hasPasskey) ?>)">
+    🔑 パスワードを変更する
+  </button>
+  <?php else: ?>
+  <div style="font-size:.82rem;color:var(--muted)">
+    パスワード変更には2段階認証（TOTP）またはパスキーの設定が必要です。
+  </div>
+  <?php endif; ?>
+
+  <?php if ($reauthDone === 'password_change' && !empty($_SESSION['reauth_ok']) && $_SESSION['reauth_ok']==='password_change'): ?>
+  <div style="margin-top:.9rem;background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);border-radius:8px;padding:.85rem">
+    <p style="font-size:.82rem;font-weight:600;color:var(--income);margin-bottom:.6rem">✅ 認証完了 — 新しいパスワードを設定してください</p>
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+      <input type="hidden" name="action" value="change_password">
+      <div class="form-group">
+        <label>新しいパスワード（8文字以上）</label>
+        <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+          <input type="password" name="new_password" id="new-password" required minlength="8" autocomplete="new-password">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('new-password', this)">表示</button>
+        </div>
+      </div>
+      <div style="display:flex;align-items:center;gap:.5rem;margin:-.2rem 0 .6rem;max-width:360px">
+        <div style="flex:1;height:8px;background:var(--surface);border:1px solid var(--border);border-radius:99px;overflow:hidden">
+          <div id="new-password-meter" style="height:100%;width:0%;background:var(--danger);transition:width .15s"></div>
+        </div>
+        <span id="new-password-label" style="font-size:.78rem;color:var(--muted);min-width:78px">未入力</span>
+      </div>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-bottom:.7rem">
+        <button type="button" class="btn btn-secondary btn-sm" onclick="generateStrongPasswordFor('new-password')">🎲 強力なパスワードを生成</button>
+        <button type="button" class="btn btn-secondary btn-sm" onclick="copyPasswordValue('new-password')">📋 現在のPWをコピー</button>
+      </div>
+      <div class="form-group">
+        <label>新しいパスワード（確認）</label>
+        <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
+          <input type="password" name="new_password_confirm" id="new-password-confirm" required minlength="8" autocomplete="new-password">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('new-password-confirm', this)">表示</button>
+        </div>
+      </div>
+      <div class="flex gap-sm">
+        <button type="submit" class="btn btn-primary btn-sm">保存する</button>
+        <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary btn-sm">キャンセル</a>
+      </div>
+    </form>
+  </div>
+  <?php endif; ?>
+</div>
+
 <!-- 2FA TOTP -->
 <div class="settings-section">
   <h3>🔐 2段階認証（認証アプリ TOTP）</h3>
@@ -465,6 +540,69 @@ if ($themeSavedMsg) unset($_SESSION['theme_saved_msg']);
 </div>
 
 <script>
+function togglePw(id, btn){
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.type = (el.type === 'password') ? 'text' : 'password';
+  if (btn) btn.textContent = (el.type === 'password') ? '表示' : '非表示';
+}
+
+function evaluatePasswordStrength(pw){
+  let score = 0;
+  if (!pw) return {score:0,label:'未入力',color:'var(--muted)'};
+  if (pw.length >= 8) score++;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^A-Za-z0-9]/.test(pw)) score++;
+  const pct = Math.min(100, score * 20);
+  if (pct >= 80) return {score:pct,label:'強い',color:'var(--income)'};
+  if (pct >= 60) return {score:pct,label:'普通',color:'#f59e0b'};
+  return {score:pct,label:'弱い',color:'var(--danger)'};
+}
+
+function bindPasswordStrength(inputId, meterId, labelId){
+  const inp = document.getElementById(inputId);
+  const meter = document.getElementById(meterId);
+  const label = document.getElementById(labelId);
+  if (!inp || !meter || !label) return;
+  const apply = ()=>{
+    const r = evaluatePasswordStrength(inp.value || '');
+    meter.style.width = `${r.score}%`;
+    meter.style.background = r.color;
+    label.textContent = r.label;
+    label.style.color = r.color;
+  };
+  inp.addEventListener('input', apply);
+  apply();
+}
+
+function generateStrongPasswordFor(inputId){
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+[]{}';
+  let out = '';
+  const bytes = new Uint8Array(20);
+  crypto.getRandomValues(bytes);
+  bytes.forEach(b => out += chars[b % chars.length]);
+  const inp = document.getElementById(inputId);
+  if (!inp) return;
+  inp.value = out;
+  inp.dispatchEvent(new Event('input'));
+  inp.focus();
+  inp.select();
+  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(out).catch(()=>{});
+}
+
+function copyPasswordValue(inputId){
+  const inp = document.getElementById(inputId);
+  if (!inp || !inp.value) { alert('コピーするパスワードがありません。'); return; }
+  navigator.clipboard.writeText(inp.value)
+    .then(()=>alert('パスワードをコピーしました。'))
+    .catch(()=>alert('コピーに失敗しました。'));
+}
+
+bindPasswordStrength('pw-checker', 'pw-checker-meter', 'pw-checker-label');
+bindPasswordStrength('new-password', 'new-password-meter', 'new-password-label');
+
 // テーマ：クリックで即時保存・適用
 const THEME_NAMES = {system:'システム連動', dark:'ダーク', light:'ライト'};
 document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{

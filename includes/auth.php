@@ -107,6 +107,64 @@ class Auth {
         return false;
     }
 
+    /**
+     * 再認証済みパスワード変更:
+     * 既存データを旧キー→新キーで再暗号化し、password_hash / user_salt / セッション鍵を更新する
+     */
+    public static function changePasswordWithReencrypt(int $userId, string $newPassword): array {
+        if ($userId <= 0) return ['success'=>false,'message'=>'ユーザー情報が不正です。'];
+        if (mb_strlen($newPassword) < 8) return ['success'=>false,'message'=>'パスワードは8文字以上で入力してください。'];
+        $oldKey = Encryption::getSessionKey();
+        if (!$oldKey) return ['success'=>false,'message'=>'セッションが無効です。再ログインしてください。'];
+
+        $db = Database::getInstance();
+        try {
+            $db->beginTransaction();
+
+            $newSalt = Encryption::generateUserSalt();
+            $newKey  = Encryption::deriveUserKey($newPassword, $newSalt);
+            $newHash = password_hash($newPassword, PASSWORD_ARGON2ID);
+
+            self::reencryptTableColumn($db, 'wallets',            'name_enc',        $userId, $oldKey, $newKey);
+            self::reencryptTableColumn($db, 'wallets',            'gift_number_enc', $userId, $oldKey, $newKey, true);
+            self::reencryptTableColumn($db, 'categories',         'name_enc',        $userId, $oldKey, $newKey);
+            self::reencryptTableColumn($db, 'transactions',       'amount_enc',      $userId, $oldKey, $newKey);
+            self::reencryptTableColumn($db, 'transactions',       'description_enc', $userId, $oldKey, $newKey);
+            self::reencryptTableColumn($db, 'transactions',       'notes_enc',       $userId, $oldKey, $newKey, true);
+            self::reencryptTableColumn($db, 'user_2fa',           'secret_enc',      $userId, $oldKey, $newKey);
+            self::reencryptTableColumn($db, 'user_2fa',           'backup_codes_enc',$userId, $oldKey, $newKey, true);
+            self::reencryptTableColumn($db, 'user_passkeys',      'device_name_enc', $userId, $oldKey, $newKey, true);
+            self::reencryptTableColumn($db, 'user_trusted_devices','device_name_enc',$userId, $oldKey, $newKey);
+
+            $db->prepare('UPDATE users SET password_hash=?, user_salt=? WHERE id=?')
+               ->execute([$newHash, $newSalt, $userId]);
+
+            $db->commit();
+            $_SESSION['enc_key'] = $newKey;
+            return ['success'=>true,'message'=>'パスワードを変更しました。'];
+        } catch (Exception $e) {
+            if ($db->inTransaction()) $db->rollBack();
+            error_log('ChangePassword: '.$e->getMessage());
+            return ['success'=>false,'message'=>'パスワード変更に失敗しました。'];
+        }
+    }
+
+    private static function reencryptTableColumn(PDO $db, string $table, string $column, int $userId, string $oldKey, string $newKey, bool $nullable = false): void {
+        $rows = $db->prepare("SELECT id, {$column} AS enc_val FROM {$table} WHERE user_id=?");
+        $rows->execute([$userId]);
+        $up = $db->prepare("UPDATE {$table} SET {$column}=? WHERE id=? AND user_id=?");
+        foreach ($rows->fetchAll() as $r) {
+            $enc = $r['enc_val'] ?? null;
+            if ($enc === null || $enc === '') {
+                if (!$nullable) throw new RuntimeException("{$table}.{$column} が空です。");
+                continue;
+            }
+            $plain = Encryption::decrypt((string)$enc, $oldKey);
+            if ($plain === null) throw new RuntimeException("{$table}.{$column} の復号に失敗しました。");
+            $up->execute([Encryption::encrypt($plain, $newKey), (int)$r['id'], $userId]);
+        }
+    }
+
     public static function registerTrustedDevice(int $userId, string $deviceName): bool {
         if ($userId <= 0 || $deviceName === '') return false;
         $selector = bin2hex(random_bytes(16));
