@@ -436,8 +436,8 @@ function outputPasswordZip(int $uid, string $username, string $pw): void {
     $ts   = date('YmdHis');
     $tmp  = sys_get_temp_dir().'/kakeibo_'.$uid.'_'.$ts.'_'.bin2hex(random_bytes(8));
     if (!mkdir($tmp, 0700)) {
-        http_response_code(500);
-        die('バックアップファイルの作成に失敗しました。');
+        appLog('error', 'バックアップ一時ディレクトリの作成に失敗しました。');
+        renderHttpErrorPage(500);
     }
     writeCsv($tmp.'/wallets.csv', ['id','type','name','gift_number','is_active'],
         array_map(fn($w)=>[$w['id'],$w['type'],$w['name'],$w['gift_number']??'',$w['is_active']], $data['wallets']));
@@ -498,5 +498,5 @@ function parseCsvFile(string $file): array|false {
 
 /* ========== ページルーティング ========== */
 $pageFile = __DIR__.'/pages/'.preg_replace('/[^a-z_]/','', $page).'.php';
-if (!file_exists($pageFile)) $pageFile = __DIR__.'/pages/dashboard.php';
+if (!file_exists($pageFile)) renderHttpErrorPage(404);
 require_once __DIR__.'/pages/layout.php';
