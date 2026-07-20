@@ -7,7 +7,7 @@ $base = appBase();
 $tm           = new TransactionModel();
 $wm           = new WalletModel();
 $cm           = new CategoryModel();
-$transactions = $tm->getMonthly($uid, $year, $month);
+$transactions = $tm->getMonthlyWithWalletBalances($uid, $year, $month);
 $summary      = $tm->getMonthlySummary($uid, $year, $month);
 $wallets      = $wm->getActive($uid);
 $categories   = $cm->getAll($uid);
@@ -64,7 +64,7 @@ $today = date('Y-m-d');
     <table>
       <thead><tr>
         <th>日付</th><th>種別</th><th>内容</th><th>カテゴリ</th><th>ウォレット</th>
-        <th class="text-right" style="min-width:90px">金額</th><th style="min-width:100px"></th>
+        <th class="text-right" style="min-width:90px">金額</th><th class="text-right" style="min-width:110px">取引後残高</th><th style="min-width:100px"></th>
       </tr></thead>
       <tbody>
       <?php foreach ($transactions as $t): ?>
@@ -77,6 +77,9 @@ $today = date('Y-m-d');
         <td class="text-sm text-muted" style="white-space:nowrap"><?= walletTypeIcon($t['wallet_type']) ?> <?= h($t['wallet_name']) ?></td>
         <td class="text-right amount-<?= h($t['type']) ?>" style="white-space:nowrap;font-family:'DM Mono',monospace">
           <?= $t['type']==='income'?'+':'-' ?><?= formatMoney($t['amount']) ?>
+        </td>
+        <td class="text-right <?= ($t['post_wallet_balance'] ?? 0)>=0?'stat-income':'stat-expense' ?>" style="white-space:nowrap;font-family:'DM Mono',monospace;font-size:.78rem">
+          <?= (($t['post_wallet_balance'] ?? 0)<0?'-':'') ?><?= formatMoney(abs($t['post_wallet_balance'] ?? 0)) ?>
         </td>
         <td>
           <div class="flex gap-sm">
@@ -117,6 +120,9 @@ $today = date('Y-m-d');
       <span class="tx-amount <?= $t['type']==='income'?'amount-income':'amount-expense' ?>">
         <?= $t['type']==='income'?'+':'-' ?><?= formatMoney($t['amount']) ?>
       </span>
+    </div>
+    <div class="text-right text-muted" style="font-size:.72rem;font-family:'DM Mono',monospace;margin-top:-.2rem;margin-bottom:.3rem">
+      取引後 <?= (($t['post_wallet_balance'] ?? 0)<0?'-':'') ?><?= formatMoney(abs($t['post_wallet_balance'] ?? 0)) ?>
     </div>
     <!-- 行2: 内容（クリックで詳細） -->
     <div style="font-size:.875rem;font-weight:500;margin-bottom:.28rem;cursor:pointer;color:var(--text)"
@@ -311,6 +317,7 @@ function makeTxDetail(array $t): array {
         'wallet_icon' => walletTypeIcon($t['wallet_type']),
         'description' => $t['description'],
         'notes'       => $t['notes'],
+        'post_wallet_balance' => $t['post_wallet_balance'] ?? null,
     ];
 }
 ?>
