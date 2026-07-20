@@ -165,6 +165,45 @@ class TransactionModel {
         return array_map(fn($r) => $this->decryptRow($r, $key), $stmt->fetchAll());
     }
 
+    /** 月別取引に「その取引後のウォレット残高」を付与 */
+    public function getMonthlyWithWalletBalances(int $userId, int $year, int $month): array {
+        $key  = Encryption::getSessionKey();
+        $from = sprintf('%04d-%02d-01', $year, $month);
+        $to   = date('Y-m-t', strtotime($from));
+        $stmt = $this->db->prepare($this->baseSelect() . ' WHERE t.user_id=? AND t.t_date <= ? ORDER BY t.t_date ASC, t.id ASC');
+        $stmt->execute([$userId, $to]);
+
+        $balances = [];
+        $monthly  = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $r = $this->decryptRow($row, $key);
+            $wid = (int)$r['wallet_id'];
+            $balances[$wid] = ($balances[$wid] ?? 0) + ($r['type'] === 'income' ? $r['amount'] : -$r['amount']);
+            if ($r['t_date'] >= $from && $r['t_date'] <= $to) {
+                $r['post_wallet_balance'] = $balances[$wid];
+                $monthly[] = $r;
+            }
+        }
+        return array_reverse($monthly);
+    }
+
+    /** 指定ウォレットの残高推移 */
+    public function getWalletLedger(int $userId, int $walletId): array {
+        $key  = Encryption::getSessionKey();
+        $stmt = $this->db->prepare($this->baseSelect() . ' WHERE t.user_id=? AND t.wallet_id=? ORDER BY t.t_date ASC, t.id ASC');
+        $stmt->execute([$userId, $walletId]);
+
+        $running = 0;
+        $rows = [];
+        foreach ($stmt->fetchAll() as $row) {
+            $r = $this->decryptRow($row, $key);
+            $running += $r['type'] === 'income' ? $r['amount'] : -$r['amount'];
+            $r['post_wallet_balance'] = $running;
+            $rows[] = $r;
+        }
+        return array_reverse($rows);
+    }
+
     public function getAll(int $userId, ?string $from = null, ?string $to = null): array {
         $key    = Encryption::getSessionKey();
         $sql    = $this->baseSelect() . ' WHERE t.user_id=?';

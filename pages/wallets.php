@@ -77,6 +77,7 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
       <?= ($balance<0?'-':'').formatMoney(abs($balance)) ?>
     </div>
     <div class="wallet-actions">
+      <a class="btn btn-primary btn-sm" href="<?= h($base) ?>index.php?page=wallet_detail&wallet_id=<?= $w['id'] ?>">📈 推移</a>
       <button class="btn btn-secondary btn-sm" data-modal-open="modal-edit-wallet"
               data-fill='<?= h(json_encode(['id'=>$w['id'],'name'=>$w['name'],'gift_number'=>$w['gift_number']??''])) ?>'>
         ✏️ 編集
