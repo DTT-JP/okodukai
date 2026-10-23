@@ -53,13 +53,18 @@ class TOTP {
         return str_pad((string)$code, self::DIGITS, '0', STR_PAD_LEFT);
     }
 
-    /** 検証（前後1ステップ = ±30秒 許容） */
-    public static function verify(string $secret, string $userCode): bool {
+    /**
+     * 検証（前後1ステップ = ±30秒 許容）
+     * 合致した場合は $matchedStep へ絶対step番号を格納（呼出側がリプレイガードで使用）
+     */
+    public static function verify(string $secret, string $userCode, ?int &$matchedStep = null): bool {
         $userCode = preg_replace('/\s+/', '', $userCode);
         if (strlen($userCode) !== self::DIGITS) return false;
         $now = time();
         for ($offset = -1; $offset <= 1; $offset++) {
-            if (hash_equals(self::getOTP($secret, $now + $offset * self::PERIOD), $userCode)) {
+            $step = intdiv($now + $offset * self::PERIOD, self::PERIOD);
+            if (hash_equals(self::getOTP($secret, $step * self::PERIOD), $userCode)) {
+                $matchedStep = $step;
                 return true;
             }
         }
@@ -82,12 +87,6 @@ class TOTP {
             'period'    => self::PERIOD,
         ]);
         return 'otpauth://totp/' . $label . '?' . $params;
-    }
-
-    /** QRコード画像URL（api.qrserver.com） */
-    public static function getQRCodeUrl(string $username, string $secret): string {
-        $uri = self::getOtpauthUri($username, $secret);
-        return 'https://api.qrserver.com/v1/create-qr-code/?size=220x220&ecc=M&data=' . rawurlencode($uri);
     }
 
     /**

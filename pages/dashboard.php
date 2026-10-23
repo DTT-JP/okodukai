@@ -1,4 +1,5 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle = 'ダッシュボード';
 $uid  = (int)$_SESSION['user_id'];
 $base = appBase();
@@ -194,7 +195,7 @@ $prevYear = $year - 1; $nextYear = $year + 1;
 @media(max-width:480px){.summary-grid{grid-template-columns:1fr;}}
 </style>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g" crossorigin="anonymous"></script>
 <script>
 // カテゴリ色パレット
 const EXP_PALETTE = ['#fb923c','#f87171','#fbbf24','#e879f9','#60a5fa','#f472b6','#a78bfa','#34d399','#22d3ee'];
@@ -240,8 +241,8 @@ const expTotal = <?= array_sum($expCats) ?>;
 new Chart(document.getElementById('pieExp'),{
   type:'doughnut',
   data:{
-    labels: <?= json_encode(array_keys($expCats)) ?>,
-    datasets:[{data:<?= json_encode(array_values($expCats)) ?>,
+    labels: <?= jse(array_keys($expCats)) ?>,
+    datasets:[{data:<?= jse(array_values($expCats)) ?>,
       backgroundColor:EXP_PALETTE.slice(0,<?= count($expCats) ?>),borderWidth:0,hoverOffset:4}]
   },
   options: pieOpts(expTotal)
@@ -253,8 +254,8 @@ const incTotal = <?= array_sum($incCats) ?>;
 new Chart(document.getElementById('pieInc'),{
   type:'doughnut',
   data:{
-    labels: <?= json_encode(array_keys($incCats)) ?>,
-    datasets:[{data:<?= json_encode(array_values($incCats)) ?>,
+    labels: <?= jse(array_keys($incCats)) ?>,
+    datasets:[{data:<?= jse(array_values($incCats)) ?>,
       backgroundColor:INC_PALETTE.slice(0,<?= count($incCats) ?>),borderWidth:0,hoverOffset:4}]
   },
   options: pieOpts(incTotal)
@@ -262,8 +263,8 @@ new Chart(document.getElementById('pieInc'),{
 <?php endif; ?>
 
 // ===== 年間月別棒グラフ＋総資産折れ線 =====
-const monthly = <?= json_encode(array_values($monthly)) ?>;
-const yearlyAssets = <?= json_encode(array_values($yearlyAssets)) ?>; // null = データなし
+const monthly = <?= jse(array_values($monthly)) ?>;
+const yearlyAssets = <?= jse(array_values($yearlyAssets)) ?>; // null = データなし
 
 new Chart(document.getElementById('yearChart'),{
   type:'bar',
@@ -316,10 +317,10 @@ new Chart(document.getElementById('yearChart'),{
 
 <?php if ($view === 'monthly'): ?>
 // ===== 日別棒グラフ＋資産折れ線 =====
-const dailyIncome  = <?= json_encode($dailyIncome) ?>;
-const dailyExpense = <?= json_encode($dailyExpense) ?>;
-const dailyAssets  = <?= json_encode($dailyAssetValues) ?>;
-const dailyLabels  = <?= json_encode($dailyLabels) ?>;
+const dailyIncome  = <?= jse($dailyIncome) ?>;
+const dailyExpense = <?= jse($dailyExpense) ?>;
+const dailyAssets  = <?= jse($dailyAssetValues) ?>;
+const dailyLabels  = <?= jse($dailyLabels) ?>;
 
 new Chart(document.getElementById('dailyChart'),{
   type:'bar',
@@ -388,80 +389,16 @@ if(addModal) filterCategories(addModal,'expense');
 function calcAssetsAt(int $uid, string $dateStr): int {
     $db   = Database::getInstance();
     $key  = Encryption::getSessionKey();
-    $stmt = $db->prepare('SELECT wallet_id,type,amount_enc FROM transactions WHERE user_id=? AND t_date<=?');
-    $stmt->execute([$uid, $dateStr]);
+    $stmt = $db->prepare('SELECT id,wallet_id,category_id,t_date,type,amount_enc FROM transactions WHERE user_id=? AND t_date<=?'.TransactionModel::ACTIVE_WALLET_SQL);
+    $stmt->execute([$uid, $dateStr, $uid]);
     $bal = [];
     foreach ($stmt->fetchAll() as $r) {
-        $a = (int)Encryption::decrypt($r['amount_enc'], $key);
+        $p = Encryption::decrypt($r['amount_enc'], $key, TransactionModel::aadFor($r, 'amount', $uid));
+        if ($p === null) throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
+        $a = (int)$p;
         $bal[$r['wallet_id']] = ($bal[$r['wallet_id']] ?? 0) + ($r['type']==='income' ? $a : -$a);
     }
     return array_sum($bal);
-}
-
-function renderTransactionTable(array $txs): string {
-    ob_start(); ?>
-    <table>
-      <thead><tr>
-        <th>日付</th><th>種別</th><th>内容</th><th>カテゴリ</th><th>ウォレット</th>
-        <th class="text-right">金額</th>
-      </tr></thead>
-      <tbody>
-      <?php foreach ($txs as $t): ?>
-      <tr style="cursor:pointer" onclick="showDetail(<?= h(json_encode([
-        'date'        => date('Y年n月j日', strtotime($t['t_date'])),
-        'type'        => $t['type'],
-        'amount'      => $t['amount'],
-        'cat_name'    => $t['cat_name'],
-        'wallet_name' => $t['wallet_name'],
-        'wallet_icon' => walletTypeIcon($t['wallet_type']),
-        'description' => $t['description'],
-        'notes'       => $t['notes'],
-      ])) ?>)">
-        <td class="text-muted text-sm" style="white-space:nowrap"><?= h(date('n/j', strtotime($t['t_date']))) ?></td>
-        <td><span class="badge badge-<?= h($t['type']) ?>"><?= $t['type']==='income'?'収入':'支出' ?></span></td>
-        <td><?= h($t['description']?:'—') ?></td>
-        <td class="text-sm"><?= h($t['cat_name']) ?></td>
-        <td class="text-sm text-muted"><?= walletTypeIcon($t['wallet_type']) ?> <?= h($t['wallet_name']) ?></td>
-        <td class="text-right amount-<?= h($t['type']) ?>" style="white-space:nowrap">
-          <?= $t['type']==='income'?'+':'-' ?><?= formatMoney($t['amount']) ?>
-        </td>
-      </tr>
-      <?php endforeach; ?>
-      </tbody>
-    </table>
-    <?php return ob_get_clean();
-}
-
-function renderTransactionCards(array $txs): string {
-    ob_start(); ?>
-    <?php foreach ($txs as $t): ?>
-    <div class="tx-card" onclick="showDetail(<?= h(json_encode([
-      'date'        => date('Y年n月j日', strtotime($t['t_date'])),
-      'type'        => $t['type'],
-      'amount'      => $t['amount'],
-      'cat_name'    => $t['cat_name'],
-      'wallet_name' => $t['wallet_name'],
-      'wallet_icon' => walletTypeIcon($t['wallet_type']),
-      'description' => $t['description'],
-      'notes'       => $t['notes'],
-    ])) ?>)">
-      <div class="tx-row1">
-        <div style="display:flex;align-items:center;gap:.4rem;min-width:0">
-          <span class="tx-date"><?= h(date('n/j', strtotime($t['t_date']))) ?></span>
-          <span class="badge badge-<?= h($t['type']) ?>"><?= $t['type']==='income'?'収入':'支出' ?></span>
-          <span class="tx-desc"><?= h($t['description']?:'—') ?></span>
-        </div>
-        <span class="tx-amount <?= $t['type']==='income'?'amount-income':'amount-expense' ?>">
-          <?= $t['type']==='income'?'+':'-' ?><?= formatMoney($t['amount']) ?>
-        </span>
-      </div>
-      <div class="tx-row2">
-        <span class="tx-meta"><?= h($t['cat_name']) ?></span>
-        <span class="tx-meta" style="margin-left:auto"><?= walletTypeIcon($t['wallet_type']) ?> <?= h($t['wallet_name']) ?></span>
-      </div>
-    </div>
-    <?php endforeach;
-    return ob_get_clean();
 }
 
 function renderAddModal(array $wallets, array $categories, string $today, int $year, int $month, string $base): string {

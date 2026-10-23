@@ -1,4 +1,5 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle = '収支明細';
 $uid  = (int)$_SESSION['user_id'];
 $base = appBase();
@@ -72,7 +73,7 @@ $today = date('Y-m-d');
         <td class="text-muted text-sm" style="white-space:nowrap"><?= h(date('n/j (D)', strtotime($t['t_date']))) ?></td>
         <td><span class="badge badge-<?= h($t['type']) ?>"><?= $t['type']==='income'?'収入':'支出' ?></span></td>
         <td style="cursor:pointer;max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"
-            onclick="showDetail(<?= h(json_encode(makeTxDetail($t))) ?>)"><?= h($t['description']?:'—') ?></td>
+            onclick="showDetail(<?= h(jse(makeTxDetail($t))) ?>)"><?= h($t['description']?:'—') ?></td>
         <td class="text-sm"><?= h($t['cat_name']) ?></td>
         <td class="text-sm text-muted" style="white-space:nowrap"><?= walletTypeIcon($t['wallet_type']) ?> <?= h($t['wallet_name']) ?></td>
         <td class="text-right amount-<?= h($t['type']) ?>" style="white-space:nowrap;font-family:'DM Mono',monospace">
@@ -84,7 +85,7 @@ $today = date('Y-m-d');
         <td>
           <div class="flex gap-sm">
             <button class="btn btn-secondary btn-sm" data-modal-open="modal-edit"
-                    data-fill='<?= h(json_encode([
+                    data-fill='<?= h(jse([
                       'id'=>$t['id'],'type'=>$t['type'],'wallet_id'=>$t['wallet_id'],
                       'category_id'=>$t['category_id'],'amount'=>$t['amount'],
                       'description'=>$t['description'],'notes'=>$t['notes'],
@@ -126,7 +127,7 @@ $today = date('Y-m-d');
     </div>
     <!-- 行2: 内容（クリックで詳細） -->
     <div style="font-size:.875rem;font-weight:500;margin-bottom:.28rem;cursor:pointer;color:var(--text)"
-         onclick="showDetail(<?= h(json_encode(makeTxDetail($t))) ?>)">
+         onclick="showDetail(<?= h(jse(makeTxDetail($t))) ?>)">
       <?= h($t['description'] ?: '（内容なし）') ?>
     </div>
     <!-- 行3: カテゴリ・ウォレット -->
@@ -137,7 +138,7 @@ $today = date('Y-m-d');
     <!-- 行4: 編集・削除ボタン -->
     <div class="flex gap-sm">
       <button class="btn btn-secondary btn-sm" style="flex:1" data-modal-open="modal-edit"
-              data-fill='<?= h(json_encode([
+              data-fill='<?= h(jse([
                 'id'=>$t['id'],'type'=>$t['type'],'wallet_id'=>$t['wallet_id'],
                 'category_id'=>$t['category_id'],'amount'=>$t['amount'],
                 'description'=>$t['description'],'notes'=>$t['notes'],

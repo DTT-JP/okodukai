@@ -1,5 +1,6 @@
 <!DOCTYPE html>
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 // チラつき防止：PHPでテーマを確定してhtmlタグに埋め込む
 $serverTheme = $_SESSION['theme'] ?? 'system';
 $htmlTheme   = ($serverTheme === 'system') ? 'dark' : $serverTheme;
@@ -7,6 +8,7 @@ $reauthPasskeyIds = [];
 if (!empty($_SESSION['user_id'])) {
   try { $reauthPasskeyIds = (new TwoFAModel())->getCredentialIds((int)$_SESSION['user_id']); } catch (Exception $e) {}
 }
+$reauthWaChallenge = Security::ensureChallenge('reauth');
 ?>
 <html lang="ja" data-theme="<?= h($htmlTheme) ?>">
 <head>
@@ -24,9 +26,10 @@ if (!empty($_SESSION['user_id'])) {
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <?php $base = appBase(); ?>
 <script>
+const _kkCsrf = <?= jse($_SESSION['csrf_token'] ?? '') ?>;
 /* テーマ即時適用（チラつき防止）*/
 (function(){
-  var ST = <?= json_encode($serverTheme) ?>;
+  var ST = <?= jse($serverTheme) ?>;
   var LS = localStorage.getItem('kakeibo_theme') || 'system';
   var t  = (ST !== 'system') ? ST : LS;
   var r  = (t === 'system')
@@ -274,7 +277,11 @@ tr:hover td{background:rgba(255,255,255,.02);}
   <div style="display:flex;align-items:center;gap:.65rem">
     <span style="font-size:.75rem;color:var(--muted)">👤 <?= h($_SESSION['username']??'') ?></span>
     <a href="<?= h($base) ?>index.php?page=settings" style="font-size:.9rem;text-decoration:none">⚙️</a>
-    <a href="<?= h($base) ?>index.php?page=logout" style="font-size:.8rem;color:var(--muted);text-decoration:none">🚪</a>
+    <form method="POST" action="<?= h($base) ?>index.php" style="margin:0">
+      <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token'] ?? '') ?>">
+      <input type="hidden" name="action" value="logout">
+      <button type="submit" style="font-size:.8rem;color:var(--muted);text-decoration:none;background:none;border:none;padding:0;cursor:pointer;font-family:inherit;line-height:1">🚪</button>
+    </form>
   </div>
 </header>
 
@@ -297,7 +304,13 @@ tr:hover td{background:rgba(255,255,255,.02);}
       </a>
       <?php endforeach; ?>
     </nav>
-    <div class="nav-bottom"><a href="<?= h($base) ?>index.php?page=logout">🚪 ログアウト</a></div>
+    <div class="nav-bottom">
+      <form method="POST" action="<?= h($base) ?>index.php" style="margin:0">
+        <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token'] ?? '') ?>">
+        <input type="hidden" name="action" value="logout">
+        <button type="submit" style="color:var(--muted);text-decoration:none;font-size:.8rem;background:none;border:none;padding:0;cursor:pointer;font-family:inherit">🚪 ログアウト</button>
+      </form>
+    </div>
   </aside>
 
   <main class="main">
@@ -467,11 +480,16 @@ if('serviceWorker' in navigator) navigator.serviceWorker.register('<?= h($base) 
   // ページ表示時: sessionStorageにフラグがなければサーバーセッションも無効
   if (!sessionStorage.getItem(KEY)) {
     // 既存セッションがあればログアウト
-    const hasSession = <?= json_encode(Auth::check()) ?>;
+    const hasSession = <?= jse(Auth::check()) ?>;
     if (hasSession) {
       // サーバーのセッションをクリアするためログアウトエンドポイントへ
       // fetch で非同期送信（リダイレクトなし）してからページリロード
-      fetch('<?= h($base) ?>index.php?page=logout', {method:'GET', credentials:'same-origin'})
+      fetch('<?= h($base) ?>index.php', {
+        method:'POST',
+        credentials:'same-origin',
+        headers:{'Content-Type':'application/x-www-form-urlencoded'},
+        body:new URLSearchParams({ action:'logout', csrf_token:_kkCsrf })
+      })
         .finally(()=>{ location.href = '<?= h($base) ?>index.php?page=login'; });
       return;
     }
@@ -482,7 +500,7 @@ if('serviceWorker' in navigator) navigator.serviceWorker.register('<?= h($base) 
 
 /* ===== テーマ（設定ページの値を最優先） ===== */
 const THEME_KEY    = 'kakeibo_theme';
-const SERVER_THEME = <?= json_encode($serverTheme) ?>;
+const SERVER_THEME = <?= jse($serverTheme) ?>;
 
 function getSystemTheme(){
   return window.matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light';
@@ -501,6 +519,7 @@ window.matchMedia('(prefers-color-scheme:dark)').addEventListener('change', ()=>
 /* ===== 共通再認証モーダル ===== */
 let _reauthHasPasskey = false;
 const _reauthBase = '<?= h($base) ?>';
+const _waReauthChallenge = <?= jse($reauthWaChallenge) ?>;
 
 /**
  * openReauthModal(purpose, extra, title, desc, hasPasskey, exportParams)
@@ -586,7 +605,7 @@ async function execPasskeyReauth(){
   }
   st.textContent = 'パスキーを確認中...'; st.style.color = 'var(--muted)';
   try {
-    const ch   = crypto.getRandomValues(new Uint8Array(32));
+    const ch   = _base64AnyToArrayBuffer(_waReauthChallenge);
     const rpId = window.location.hostname;
     const publicKey = {
       challenge: ch,
@@ -594,7 +613,7 @@ async function execPasskeyReauth(){
       userVerification: 'preferred',
       rpId: rpId,
     };
-    const ids = <?= json_encode(array_values($reauthPasskeyIds)) ?>;
+    const ids = <?= jse(array_values($reauthPasskeyIds)) ?>;
     const allowCredentials = ids.map(id => {
       const buf = _base64AnyToArrayBuffer(id);
       return buf ? { type: 'public-key', id: buf } : null;

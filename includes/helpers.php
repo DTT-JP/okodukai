@@ -15,7 +15,8 @@ function formatMoney(int $amount): string {
 
 /** 日付フォーマット */
 function formatDate(string $date): string {
-    return date('Y年n月j日', strtotime($date));
+    $t = strtotime($date);
+    return $t === false ? '' : date('Y年n月j日', $t);
 }
 
 /**
@@ -29,15 +30,25 @@ function appBase(): string {
     return rtrim(dirname($script), '/') . '/';
 }
 
-/** リダイレクト（アプリ内相対パス） */
+/** リダイレクト（アプリ内相対パスのみ許可） */
 function redirect(string $path): void {
-    // 絶対URLはそのまま、それ以外はベースを付与
-    if (strpos($path, 'http') === 0 || strpos($path, '/') === 0) {
-        header('Location: ' . $path);
-    } else {
-        header('Location: ' . appBase() . $path);
+    // オープンリダイレクト対策: 絶対URL・プロトコル相対・改行を含むものは拒否
+    if ($path === ''
+        || !preg_match('/^[A-Za-z0-9_\-.\/?=&%+,:;#@~]*$/', $path)   // 改行・バックスラッシュ・空白・制御文字を拒否
+        || preg_match('#^[A-Za-z][A-Za-z0-9+.\-]*:#', $path)          // スキーム付き
+        || str_starts_with($path, '//') || str_starts_with($path, '/\\')
+        || str_contains($path, '..')) {
+        $path = 'index.php?page=dashboard';
     }
+    // 先頭スラッシュは除去してアプリベース配下へ固定
+    header('Location: ' . appBase() . ltrim($path, '/'));
     exit;
+}
+
+/** JSへ安全に埋め込むためのJSONエンコード（HTML特殊文字をエスケープ） */
+function jse(mixed $v): string {
+    return json_encode($v, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+        | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
 }
 
 /** フラッシュメッセージ セット */
@@ -61,7 +72,7 @@ function walletTypeLabel(string $type): string {
         'cash'    => '現金',
         'prepaid' => 'プリペイド',
         'gift'    => 'ギフト',
-        default   => $type,
+        default   => '不明',
     };
 }
 
@@ -80,7 +91,7 @@ function categoryTypeLabel(string $type): string {
     return match($type) {
         'income'  => '収入',
         'expense' => '支出',
-        default   => $type,
+        default   => '不明',
     };
 }
 

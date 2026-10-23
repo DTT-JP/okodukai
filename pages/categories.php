@@ -1,4 +1,5 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle  = 'カテゴリ管理';
 $uid        = (int)$_SESSION['user_id'];
 $base       = appBase();
@@ -30,7 +31,7 @@ $expenses   = array_values(array_filter($categories, fn($c) => $c['type']==='exp
         </div>
         <div class="flex gap-sm" style="flex-shrink:0">
           <button class="btn btn-secondary btn-sm" data-modal-open="modal-edit-cat"
-                  data-fill='<?= h(json_encode(['id'=>$c['id'],'name'=>$c['name'],'type'=>$c['type']])) ?>'>編集</button>
+                  data-fill='<?= h(jse(['id'=>$c['id'],'name'=>$c['name'],'type'=>$c['type']])) ?>'>編集</button>
           <form method="POST" action="<?= h($base) ?>index.php?page=categories" onsubmit="return confirm('削除しますか？')">
             <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
             <input type="hidden" name="action" value="delete_category">
@@ -57,7 +58,7 @@ $expenses   = array_values(array_filter($categories, fn($c) => $c['type']==='exp
         </div>
         <div class="flex gap-sm" style="flex-shrink:0">
           <button class="btn btn-secondary btn-sm" data-modal-open="modal-edit-cat"
-                  data-fill='<?= h(json_encode(['id'=>$c['id'],'name'=>$c['name'],'type'=>$c['type']])) ?>'>編集</button>
+                  data-fill='<?= h(jse(['id'=>$c['id'],'name'=>$c['name'],'type'=>$c['type']])) ?>'>編集</button>
           <form method="POST" action="<?= h($base) ?>index.php?page=categories" onsubmit="return confirm('削除しますか？')">
             <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
             <input type="hidden" name="action" value="delete_category">

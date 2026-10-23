@@ -1,9 +1,13 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle  = 'ログイン';
 $base       = appBase();
 $step       = $_GET['step'] ?? 'login';
-$hasPasskey = $_SESSION['login_has_passkey'] ?? false;
-$passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
+$tf         = $_SESSION['login_tf'] ?? ['has_passkey'=>false,'passkey_ids'=>[]];
+$passkeyIds = array_values($tf['passkey_ids'] ?? []);
+$hasPasskey = (bool)($tf['has_passkey'] ?? false);
+$isPending2fa = (str_starts_with($step, '2fa') && !empty($_SESSION['pending_2fa']));
+$login2faChallenge = ($isPending2fa && $hasPasskey) ? Security::ensureChallenge('login2fa') : null;
 ?>
 <style>
 .auth-method-btn{width:100%;padding:.7rem;border-radius:8px;background:var(--surface2);border:1px solid var(--border);
@@ -17,7 +21,7 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
 <div class="auth-wrapper">
   <div class="auth-card">
 
-<?php if ($step === '2fa' && !empty($_SESSION['pending_2fa'])): ?>
+<?php if ($isPending2fa): ?>
   <!-- 2FA: 手段選択 -->
   <div class="auth-title">🔐 2段階認証</div>
   <div class="auth-sub">認証方法を選んでください</div>
@@ -44,7 +48,7 @@ $passkeyIds = $_SESSION['login_passkey_ids'] ?? [];
     </button>
   </div>
   <p style="text-align:center;font-size:.78rem">
-    <a href="<?= h($base) ?>index.php?page=logout" style="color:var(--muted)">← ログインに戻る</a>
+    <a href="<?= h($base) ?>index.php?page=login" style="color:var(--muted)">← ログインに戻る</a>
   </p>
 
   <!-- TOTPフォーム（hidden） -->
@@ -153,6 +157,10 @@ function _bufToBase64Login(buf) {
   return btoa(bin);
 }
 
+<?php if ($login2faChallenge !== null): ?>
+const _login2faChallenge = <?= jse($login2faChallenge) ?>;
+<?php endif; ?>
+
 async function passkeyAuth2FA(){
   const st = document.getElementById('pk-status');
   if (!window.PublicKeyCredential) {
@@ -161,7 +169,7 @@ async function passkeyAuth2FA(){
   }
   st.textContent = '認証中...'; st.style.color = 'var(--muted)';
   try {
-    const ch   = crypto.getRandomValues(new Uint8Array(32));
+    const ch   = _base64AnyToArrayBuffer(_login2faChallenge);
     const rpId = window.location.hostname;
     const opts = {
       publicKey: {
@@ -171,7 +179,7 @@ async function passkeyAuth2FA(){
         rpId: rpId,
       }
     };
-    const ids = <?= json_encode(array_values($passkeyIds)) ?>;
+    const ids = <?= jse(array_values($passkeyIds)) ?>;
     const allowCredentials = ids.map(id => {
       const buf = _base64AnyToArrayBuffer(id);
       return buf ? { type: 'public-key', id: buf } : null;

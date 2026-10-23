@@ -1,4 +1,5 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle = 'ウォレット管理';
 $uid  = (int)$_SESSION['user_id'];
 $base = appBase();
@@ -41,20 +42,23 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
     このウォレットの<strong style="color:var(--danger)">すべての取引も削除</strong>されます。<br>
     確認のため、ウォレット名「<strong><?= h($dwName) ?></strong>」を入力してください。
   </div>
-  <form method="POST" action="<?= h($base) ?>index.php?page=wallets"
-        onsubmit="return confirm('本当に「<?= h(addslashes($dwName)) ?>」を削除しますか？')">
+  <div style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
+  <form method="POST" action="<?= h($base) ?>index.php?page=wallets" id="wallet-del-confirm-form" style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
     <input type="hidden" name="csrf_token"    value="<?= h($_SESSION['csrf_token']) ?>">
     <input type="hidden" name="action"         value="delete_wallet_confirmed">
     <input type="hidden" name="wallet_id"      value="<?= $confirmDeleteId ?>">
-    <input type="hidden" name="wallet_name_expected" value="<?= h($dwName) ?>">
-    <div style="display:flex;gap:.6rem;align-items:center;flex-wrap:wrap">
-      <input type="text" name="confirm_text" required
-             placeholder="<?= h($dwName) ?>"
-             style="max-width:220px;font-family:'DM Mono',monospace;letter-spacing:.05em">
-      <button type="submit" class="btn btn-danger">削除実行</button>
-      <a href="<?= h($base) ?>index.php?page=wallets&cancel_delete=1" class="btn btn-secondary">キャンセル</a>
-    </div>
+    <input type="text" name="confirm_text" required
+           placeholder="<?= h($dwName) ?>"
+           style="max-width:220px;font-family:'DM Mono',monospace;letter-spacing:.05em">
+    <button type="submit" class="btn btn-danger"
+            onclick="return confirm(<?= jse('本当に「'.$dwName.'」を削除しますか？') ?>)">削除実行</button>
   </form>
+  <form method="POST" action="<?= h($base) ?>index.php">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="cancel_wallet_delete">
+    <button type="submit" class="btn btn-secondary">キャンセル</button>
+  </form>
+  </div>
 </div>
 <?php endif; ?>
 
@@ -79,7 +83,7 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
     <div class="wallet-actions">
       <a class="btn btn-primary btn-sm" href="<?= h($base) ?>index.php?page=wallet_detail&wallet_id=<?= $w['id'] ?>">📈 推移</a>
       <button class="btn btn-secondary btn-sm" data-modal-open="modal-edit-wallet"
-              data-fill='<?= h(json_encode(['id'=>$w['id'],'name'=>$w['name'],'gift_number'=>$w['gift_number']??''])) ?>'>
+              data-fill='<?= h(jse(['id'=>$w['id'],'name'=>$w['name'],'gift_number'=>$w['gift_number']??''])) ?>'>
         ✏️ 編集
       </button>
       <form method="POST" action="<?= h($base) ?>index.php?page=wallets" style="display:inline">
@@ -91,7 +95,7 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
       </form>
       <?php if ($has2fa || $hasPasskey): ?>
       <button class="btn btn-danger btn-sm"
-              onclick="openReauthModal('delete_wallet','<?= $w['id'] ?>','🗑️ ウォレット削除の認証','「<?= h(addslashes($w['name'])) ?>」を削除するために認証してください。',<?= json_encode($hasPasskey) ?>)">
+              onclick="openReauthModal('delete_wallet',<?= jse((string)$w['id']) ?>,<?= jse('🗑️ ウォレット削除の認証') ?>,<?= jse('「'.$w['name'].'」を削除するために認証してください。') ?>,<?= jse($hasPasskey) ?>)">
         🗑️ 削除
       </button>
       <?php else: ?>

@@ -1,4 +1,5 @@
 <?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle = 'ウォレット残高推移';
 $uid  = (int)$_SESSION['user_id'];
 $base = appBase();

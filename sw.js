@@ -22,15 +22,18 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
+  // GET以外（POST/PUT等）はService Workerで扱わない（未処理rejection防止・認証付きリクエストをキャッシュしない）
+  if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // PHPページはネットワーク優先（オフライン時はキャッシュ）
+  // アプリHTML/PHPは常にネットワークのみ（キャッシュ・フォールバック禁止）
+  // 古い認証状態や個人データをオフラインで返さないための措置
   if (url.pathname.endsWith('.php') || url.pathname.endsWith('/')) {
-    event.respondWith(
-      fetch(event.request).catch(() => caches.match(event.request))
-    );
+    event.respondWith(fetch(event.request));
     return;
   }
-  // 静的アセットはキャッシュ優先
+  // 他オリジン（CDN等）はキャッシュせず常にネットワーク（SRI無しの資産を固定化しない）
+  if (url.origin !== self.location.origin) return;
+  // 同一オリジンの静的アセットはキャッシュ優先
   event.respondWith(
     caches.match(event.request).then(cached => {
       if (cached) return cached;

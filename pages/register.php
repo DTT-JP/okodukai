@@ -1,4 +1,6 @@
-<?php $pageTitle='新規登録'; $base=appBase(); ?>
+<?php
+if (!defined('APP_NAME')) { http_response_code(404); exit; }
+$pageTitle='新規登録'; $base=appBase(); ?>
 <div class="auth-wrapper">
   <div class="auth-card">
     <div class="auth-title">💰 新規登録</div>
