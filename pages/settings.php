@@ -5,24 +5,41 @@ $uid         = (int)$_SESSION['user_id'];
 $base        = appBase();
 $username    = $_SESSION['username'] ?? '';
 $tfm         = new TwoFAModel();
-$totpInfo    = $tfm->getTOTP($uid);
+$totpInfo    = null;
+$totpBroken  = false;
+try { $totpInfo = $tfm->getTOTP($uid); } catch (RuntimeException $e) { $totpBroken = true; }
 $passkeys    = $tfm->getPasskeys($uid);
 $trustedDevices = (new TrustedDeviceModel())->getByUser($uid);
 $hasPasskey  = $tfm->hasPasskey($uid);
 $trustedDeviceEnabled = $tfm->getTrustedDeviceEnabled($uid);
 $wm          = new WalletModel();
-$wallets     = $wm->getActive($uid);
+$walletReadError = false;
+try { $wallets = $wm->getAll($uid); } catch (RuntimeException $e) { $wallets = []; $walletReadError = true; }
 
 $pkRegisterChallenge = Security::ensureChallenge('pk_register');
 
-$showBackup = ($_GET['totp'] ?? '') === 'backup' && !empty($_SESSION['totp_backup_codes']);
-// 設定画面を「セットアップ中」以外で開いたら未確定のTOTP秘密は破棄（QR再表示を防ぐ）
-if (($_GET['totp'] ?? '') !== 'setup') Auth::clearTotpSetup();
+$showBackup = ($_GET['totp'] ?? '') === 'backup'
+    && (string)($_SESSION['totp_backup_nonce'] ?? '') !== ''
+    && hash_equals((string)$_SESSION['totp_backup_nonce'], (string)($_GET['k'] ?? ''))
+    && (time() - (int)($_SESSION['totp_backup_at'] ?? 0)) <= 600;
+// 未確定のTOTP秘密は10分TTLで失効する（GETで即時破棄するとCSRF的に表示機会を奪われるため行わない）
 $totpSecret = Auth::totpSetupSecret();
 $totpSetup  = $totpSecret !== '';
 
 $backupCodes = [];
-if ($showBackup) { $backupCodes = $_SESSION['totp_backup_codes']; unset($_SESSION['totp_backup_codes']); }
+if ($showBackup) {
+    $rawCodes = Vault::get('totp_backup_codes');
+    $decoded  = $rawCodes !== null ? json_decode($rawCodes, true) : null;
+    if (is_array($decoded)) $backupCodes = $decoded;
+    Vault::forget('totp_backup_codes');
+    unset($_SESSION['totp_backup_at'], $_SESSION['totp_backup_nonce']);
+} else {
+    // 期限切れの一時秘密だけ破棄する（別タブでの表示を奪わない）
+    if ((time() - (int)($_SESSION['totp_backup_at'] ?? 0)) > 600) {
+        Vault::forget('totp_backup_codes');
+        unset($_SESSION['totp_backup_at'], $_SESSION['totp_backup_nonce']);
+    }
+}
 
 $currentTheme = $_SESSION['theme'] ?? 'system';
 try {
@@ -34,36 +51,59 @@ try {
 // 再認証完了フラグ
 $reauthDone  = $_GET['reauth_done'] ?? '';
 // バックアップ用パスワード（再認証後に生成済み）
-$backupPw    = ($reauthDone === 'backup') ? Auth::backupPassword() : '';
+$backupPw    = ($reauthDone === 'backup' && Security::reauthValid('backup_full')) ? Auth::backupPassword() : '';
 $has2fa      = $totpInfo && $totpInfo['enabled'];
+$hasAny2fa   = $has2fa || $totpBroken || $hasPasskey;
 // インポート認証完了チェック（アップロードは再認証後に行われる）
-$importReady = !empty($_SESSION['import_tmp_path']) && (time() - (int)($_SESSION['import_uploaded_at'] ?? 0)) <= 600;
-// 再認証後に自動実行する設定操作の意図
-$settingsIntent = '';
-if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change') && !empty($_SESSION['settings_intent'])) {
-    $settingsIntent = (string)$_SESSION['settings_intent'];
+// 期限切れの一時ファイルはここで破棄する
+if (!empty($_SESSION['import_tmp_path']) && (time() - (int)($_SESSION['import_uploaded_at'] ?? 0)) > 600) {
+    $__oldImport = (string)$_SESSION['import_tmp_path'];
+    if ($__oldImport !== '' && is_file($__oldImport)) @unlink($__oldImport);
+    unset($_SESSION['import_tmp_path'], $_SESSION['import_uploaded_at'], $_SESSION['import_tmp_name']);
+}
+$importReady = !empty($_SESSION['import_tmp_path']) && is_file((string)$_SESSION['import_tmp_path'])
+    && (time() - (int)($_SESSION['import_uploaded_at'] ?? 0)) <= 600;
+// 再認証後に続行する設定操作の意図。
+// 自動実行はせず確認パネルを出す（キャンセル後に別目的で再認証しても勝手に実行しない）。
+$settingsIntent     = '';
+$settingsIntentData = 0;
+$intentAge = time() - (int)($_SESSION['settings_intent_at'] ?? 0);
+if ($reauthDone !== '' && $reauthDone !== 'settings_change') {
+    // 別目的の再認証が完了 → 待機中の意図は用済み
+    unset($_SESSION['settings_intent'], $_SESSION['settings_intent_data'], $_SESSION['settings_intent_at']);
+} elseif ($reauthDone === 'settings_change') {
+    if (Security::reauthValid('settings_change') && !empty($_SESSION['settings_intent']) && $intentAge <= 600) {
+        $settingsIntent     = (string)$_SESSION['settings_intent'];
+        $settingsIntentData = (int)($_SESSION['settings_intent_data'] ?? 0);
+    }
+    unset($_SESSION['settings_intent'], $_SESSION['settings_intent_data'], $_SESSION['settings_intent_at']);
+} elseif (!empty($_SESSION['settings_intent']) && $intentAge > 600) {
+    unset($_SESSION['settings_intent'], $_SESSION['settings_intent_data'], $_SESSION['settings_intent_at']);
 }
 ?>
 
-<?php if ($settingsIntent === 'setup_totp'): ?>
-<!-- 再認証後の 2FA 設定を自動実行 -->
-<form method="POST" action="<?= h($base) ?>index.php?page=settings" id="setupTotpForm" style="display:none">
-  <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
-  <input type="hidden" name="action" value="setup_totp">
-</form>
-<?php elseif ($settingsIntent === 'disable_totp'): ?>
-<!-- 再認証後の 2FA 無効化を自動実行 -->
-<form method="POST" action="<?= h($base) ?>index.php?page=settings" id="disableTotpForm" style="display:none">
-  <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
-  <input type="hidden" name="action" value="disable_totp">
-</form>
-<?php elseif ($settingsIntent === 'delete_passkey'): ?>
-<!-- 再認証後のパスキー削除を自動実行 -->
-<form method="POST" action="<?= h($base) ?>index.php?page=settings" id="deletePasskeyForm" style="display:none">
-  <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
-  <input type="hidden" name="action" value="delete_passkey">
-  <input type="hidden" name="passkey_id" value="<?= (int)($_SESSION['settings_intent_data'] ?? 0) ?>">
-</form>
+<?php if ($settingsIntent !== ''): ?>
+<div class="settings-section" style="border-color:rgba(110,231,183,.45)">
+  <h3>🔐 認証が完了しました</h3>
+  <p style="font-size:.82rem;color:var(--muted);margin-bottom:.7rem">
+    <?= h(match($settingsIntent) {
+      'setup_totp' => '2段階認証の再設定',
+      'disable_totp' => 'TOTP（認証アプリ）の無効化',
+      'delete_passkey' => 'パスキーの削除',
+      'regenerate_backup_codes' => 'バックアップコードの再生成',
+      default => '操作',
+    }) ?>を続行しますか？
+  </p>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings" style="display:flex;gap:.5rem;flex-wrap:wrap">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="<?= h($settingsIntent) ?>">
+    <?php if ($settingsIntent === 'delete_passkey'): ?>
+    <input type="hidden" name="passkey_id" value="<?= (int)$settingsIntentData ?>">
+    <?php endif; ?>
+    <button type="submit" class="btn btn-primary btn-sm">続行する</button>
+    <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary btn-sm">キャンセル</a>
+  </form>
+</div>
 <?php endif; ?>
 
 <div class="page-header">
@@ -114,7 +154,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
       <button type="button" class="btn btn-secondary btn-sm" onclick="copyPasswordValue('pw-checker')">📋 現在のPWをコピー</button>
     </div>
   </div>
-  <?php if ($has2fa || $hasPasskey): ?>
+  <?php if ($hasAny2fa): ?>
   <button class="btn btn-primary btn-sm"
           onclick="openReauthModal('password_change','','🔐 パスワード変更の認証','パスワード変更のために認証してください。',<?= jse($hasPasskey) ?>)">
     🔑 パスワードを変更する
@@ -133,10 +173,10 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
       <input type="hidden" name="action" value="change_password">
       <div class="form-group">
         <label>現在のパスワード</label>
-        <input type="password" name="current_password" required autocomplete="current-password" maxlength="200">
+        <input type="password" name="current_password" required autocomplete="current-password">
       </div>
       <div class="form-group">
-        <label>新しいパスワード（8文字以上）</label>
+        <label>新しいパスワード（8文字以上・1024バイトまで）</label>
         <div style="display:flex;gap:.45rem;align-items:center;max-width:460px">
           <input type="password" name="new_password" id="new-password" required minlength="8" autocomplete="new-password">
           <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('new-password', this)">表示</button>
@@ -178,7 +218,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     <p style="font-size:.8rem;color:var(--muted);margin-bottom:.8rem">
       ⚠️ 以下のバックアップコードを安全な場所に保存してください。<strong style="color:var(--text)">このページを離れると二度と表示されません。</strong>
     </p>
-    <div style="display:grid;grid-template-columns:repeat(2,1fr);gap:.4rem;margin-bottom:.8rem">
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.4rem;margin-bottom:.8rem">
       <?php foreach ($backupCodes as $code): ?>
       <code style="background:var(--surface2);border:1px solid var(--border);border-radius:6px;
                    padding:.3rem .6rem;font-family:'DM Mono',monospace;font-size:.88rem;text-align:center;
@@ -194,13 +234,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
   const _bkCodes = <?= jse($backupCodes) ?>;
   const _bkUser  = <?= jse($username) ?>;
   function copyBkCodes(){
-    navigator.clipboard.writeText(_bkCodes.join('\n'))
-      .then(()=>alert('バックアップコードをコピーしました。'))
-      .catch(()=>{ /* fallback */
-        const ta=document.createElement('textarea'); ta.value=_bkCodes.join('\n');
-        document.body.appendChild(ta); ta.select(); document.execCommand('copy'); ta.remove();
-        alert('コピーしました。');
-      });
+    kkCopyText(_bkCodes.join('\n'), 'バックアップコードをコピーしました。');
   }
   function dlBkCodes(){
     const txt = 'お小遣い帳 バックアップコード\nユーザー: '+_bkUser+
@@ -211,7 +245,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     const url  = URL.createObjectURL(blob);
     const a    = document.createElement('a');
     a.href     = url;
-    a.download = 'okodukai-'+_bkUser+'-backupcode.txt';
+    a.download = 'okodukai-'+_bkUser.replace(/[^A-Za-z0-9_\-]/g,'_')+'-backupcode.txt';
     document.body.appendChild(a); a.click();
     document.body.removeChild(a); URL.revokeObjectURL(url);
   }
@@ -244,10 +278,16 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     </div>
   </div>
   <script>
-  new QRCode(document.getElementById('qr-totp'), {
-    text: <?= jse(TOTP::getOtpauthUri($username, $totpSecret)) ?>,
-    width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M
-  });
+  try {
+    new QRCode(document.getElementById('qr-totp'), {
+      text: <?= jse(TOTP::getOtpauthUri($username, $totpSecret)) ?>,
+      width: 200, height: 200, correctLevel: QRCode.CorrectLevel.M
+    });
+  } catch (e) {
+    // QRライブラリが読めない場合は手動入力情報を開いておく
+    const qs = document.getElementById('qr-section'); if (qs) qs.style.display = 'none';
+    const mi = document.getElementById('manual-info'); if (mi) mi.style.display = '';
+  }
   function toggleManual(btn){
     const el = document.getElementById('manual-info');
     const open = el.style.display !== 'none';
@@ -257,6 +297,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
   </script>
 
   <p style="font-size:.85rem;color:var(--muted);margin-bottom:.75rem"><strong>Step 2:</strong> アプリの6桁コードを入力して有効化</p>
+  <p style="font-size:.75rem;color:var(--muted);margin:-.4rem 0 .6rem">※ 直前に認証で使用したコードは再利用できません。その場合は次のコードをお試しください。</p>
   <form method="POST" action="<?= h($base) ?>index.php?page=settings">
     <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
     <input type="hidden" name="action" value="verify_totp">
@@ -267,24 +308,38 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     </div>
     <div class="flex gap-sm">
       <button type="submit" class="btn btn-primary">有効化</button>
-      <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary">キャンセル</a>
     </div>
   </form>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings" style="margin-top:.5rem">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="cancel_totp_setup">
+    <button type="submit" class="btn btn-secondary btn-sm">キャンセル</button>
+  </form>
 
-<?php elseif ($has2fa): ?>
+<?php elseif ($has2fa || $totpBroken): ?>
   <div style="display:flex;align-items:center;gap:.75rem;margin-bottom:.85rem">
+    <?php if ($totpBroken): ?>
+    <span style="color:var(--danger);font-size:.9rem;font-weight:600">⚠️ 2段階認証データを読み取れません。再設定または無効化してください。</span>
+    <?php else: ?>
     <span style="color:var(--income);font-size:.9rem;font-weight:600">✅ 有効</span>
+    <?php endif; ?>
   </div>
   <form method="POST" action="<?= h($base) ?>index.php?page=settings"
-        onsubmit="return confirm('2段階認証を無効にしますか？')">
+        onsubmit="return confirm('TOTP（認証アプリ）を無効にしますか？パスキーは残りますが、バックアップコードは無効になります。')">
     <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
     <input type="hidden" name="action" value="disable_totp">
-    <button type="submit" class="btn btn-danger btn-sm">2段階認証を無効にする</button>
+    <button type="submit" class="btn btn-danger btn-sm">TOTP（認証アプリ）を無効にする</button>
   </form>
   <form method="POST" action="<?= h($base) ?>index.php?page=settings" style="margin-top:.6rem">
     <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
     <input type="hidden" name="action" value="setup_totp">
     <button type="submit" class="btn btn-secondary btn-sm">2段階認証を再設定する (再認証)</button>
+  </form>
+  <form method="POST" action="<?= h($base) ?>index.php?page=settings" style="margin-top:.6rem"
+        onsubmit="return confirm('バックアップコードを再生成しますか？古いコードは使えなくなります。')">
+    <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
+    <input type="hidden" name="action" value="regenerate_backup_codes">
+    <button type="submit" class="btn btn-secondary btn-sm">🔁 バックアップコードを再生成 (再認証)</button>
   </form>
 
 <?php else: ?>
@@ -296,7 +351,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     <input type="hidden" name="action" value="setup_totp">
     <div class="form-group">
       <label>現在のパスワード</label>
-      <input type="password" name="current_password" required autocomplete="current-password" maxlength="200" style="max-width:280px">
+      <input type="password" name="current_password" required autocomplete="current-password" style="max-width:280px">
     </div>
     <button type="submit" class="btn btn-primary btn-sm">2段階認証を設定する</button>
   </form>
@@ -316,7 +371,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
       <div>
         <div style="font-size:.875rem">🔑 <?= h($pk['device_name']) ?></div>
         <div style="font-size:.72rem;color:var(--muted)">
-          登録: <?= h(date('Y/m/d', strtotime($pk['created_at']))) ?>
+          登録: <?= h($pk['created_at'] ? date('Y/m/d', strtotime($pk['created_at'])) : '-') ?>
           <?= $pk['last_used_at'] ? ' / 最終使用: '.h(date('Y/m/d', strtotime($pk['last_used_at']))) : '' ?>
         </div>
       </div>
@@ -338,7 +393,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
   <div class="form-group">
     <label>現在のパスワード</label>
     <input type="password" id="passkey-current-password" name="current_password" form="passkey-form"
-           required autocomplete="current-password" maxlength="200" style="max-width:280px">
+           required autocomplete="current-password" style="max-width:280px">
   </div>
   <button class="btn btn-primary btn-sm" onclick="registerPasskey()">＋ パスキーを登録</button>
   <div id="passkey-status" style="margin-top:.6rem;font-size:.8rem;color:var(--muted)"></div>
@@ -362,7 +417,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
       <input type="hidden" name="action" value="save_trusted_device_enabled">
       <div class="form-group">
         <label>現在のパスワード</label>
-        <input type="password" name="current_password" required autocomplete="current-password" maxlength="200" style="max-width:280px">
+        <input type="password" name="current_password" required autocomplete="current-password" style="max-width:280px">
       </div>
       <label style="display:flex;align-items:flex-start;gap:.65rem;cursor:pointer;color:var(--text)">
         <input type="checkbox" name="trusted_device_enabled" value="1" <?= $trustedDeviceEnabled?'checked':'' ?>
@@ -383,7 +438,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
       <div>
         <div style="font-size:.875rem">🖥️ <?= h($td['device_name']) ?></div>
         <div style="font-size:.72rem;color:var(--muted)">
-          登録: <?= h(date('Y/m/d', strtotime($td['created_at']))) ?>
+          登録: <?= h($td['created_at'] ? date('Y/m/d', strtotime($td['created_at'])) : '-') ?>
           <?= $td['last_used_at'] ? ' / 最終使用: '.h(date('Y/m/d', strtotime($td['last_used_at']))) : '' ?>
           / 期限: <?= h(date('Y/m/d', strtotime($td['expires_at']))) ?>
         </div>
@@ -408,7 +463,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
     </div>
     <div class="form-group">
       <label>現在のパスワード</label>
-      <input type="password" name="current_password" required autocomplete="current-password" maxlength="200" style="max-width:280px">
+      <input type="password" name="current_password" required autocomplete="current-password" style="max-width:280px">
     </div>
     <button type="submit" class="btn btn-secondary btn-sm">＋ このデバイスを登録</button>
   </form>
@@ -417,6 +472,11 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
 <!-- データエクスポート -->
 <div class="settings-section">
   <h3>📤 データエクスポート</h3>
+  <?php if ($walletReadError): ?>
+  <div class="flash flash-error" style="margin-bottom:.75rem">
+    一部のウォレットを復号できませんでした。ウォレット別エクスポートの一覧に表示されない場合があります。
+  </div>
+  <?php endif; ?>
   <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem"></p>
   <div style="display:flex;flex-direction:column;gap:1rem">
     <!-- ウォレット別 -->
@@ -431,7 +491,11 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
             <?php endforeach; ?>
           </select>
         </div>
+        <?php if ($hasAny2fa): ?>
         <button class="btn btn-secondary btn-sm" onclick="startExportWallet()">📥 CSVダウンロード</button>
+        <?php else: ?>
+        <span style="font-size:.78rem;color:var(--muted)">エクスポートには2段階認証またはパスキーが必要です。</span>
+        <?php endif; ?>
       </div>
     </div>
     <!-- 期間指定 -->
@@ -454,12 +518,16 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
             <button type="button" class="date-cal-btn">📅</button>
           </div>
         </div>
+        <?php if ($hasAny2fa): ?>
         <button class="btn btn-secondary btn-sm" style="align-self:flex-end" onclick="startExportPeriod()">📥 CSVダウンロード</button>
+        <?php else: ?>
+        <span style="font-size:.78rem;color:var(--muted)">エクスポートには2段階認証またはパスキーが必要です。</span>
+        <?php endif; ?>
       </div>
     </div>
     <!-- バックアップ -->
     <div>
-      <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">全データバックアップ（パスワード付きZIP）</p>
+      <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">家計簿データのバックアップ（パスワード付きZIP）</p>
       <?php if (!empty($backupPw)): ?>
       <div style="background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);border-radius:8px;padding:.85rem;margin-bottom:.75rem">
         <p style="font-size:.82rem;font-weight:600;color:var(--income);margin-bottom:.55rem">✅ 認証完了 — バックアップの準備ができました</p>
@@ -479,7 +547,7 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
           <button type="submit" class="btn btn-primary btn-sm">📦 バックアップZIPをダウンロード</button>
         </form>
       </div>
-      <?php elseif ($has2fa || $hasPasskey): ?>
+      <?php elseif ($hasAny2fa): ?>
       <button class="btn btn-secondary btn-sm"
               onclick="openReauthModal('backup_full','','🔐 バックアップの認証','バックアップを開始するために認証してください。',<?= jse($hasPasskey) ?>)">
         📦 バックアップZIPを作成
@@ -502,17 +570,16 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
   <div style="background:rgba(52,211,153,.1);border:1px solid rgba(52,211,153,.3);border-radius:8px;padding:.85rem;margin-bottom:.75rem">
     <p style="font-size:.82rem;font-weight:600;color:var(--income);margin-bottom:.55rem">✅ 認証完了 — インポートの準備ができました</p>
     <p style="font-size:.8rem;color:var(--muted);margin-bottom:.55rem">対象ファイル: <strong style="color:var(--text)"><?= h($_SESSION['import_tmp_name'] ?? '') ?></strong></p>
-    <form method="POST" action="<?= h($base) ?>index.php?page=settings"
-          onsubmit="return confirm('CSVをインポートしますか？')">
+    <form method="POST" action="<?= h($base) ?>index.php?page=settings">
       <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
-      <input type="hidden" name="action" value="import_csv">
       <div style="display:flex;gap:.5rem;flex-wrap:wrap">
-        <button type="submit" class="btn btn-primary btn-sm">インポート実行</button>
-        <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary btn-sm">キャンセル</a>
+        <button type="submit" name="action" value="import_csv" class="btn btn-primary btn-sm"
+                onclick="return confirm('CSVをインポートしますか？')">インポート実行</button>
+        <button type="submit" name="action" value="cancel_import" formnovalidate class="btn btn-secondary btn-sm">キャンセル</button>
       </div>
     </form>
   </div>
-  <?php elseif ($has2fa || $hasPasskey): ?>
+  <?php elseif ($hasAny2fa): ?>
   <?php if (Security::reauthValid('import')): ?>
   <!-- 再認証済み: ファイルを選択してアップロード -->
   <form method="POST" action="<?= h($base) ?>index.php?page=settings" enctype="multipart/form-data">
@@ -546,17 +613,17 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
   <?php endif; ?>
 </div>
 
-<!-- 全データ削除（共通認証フロー） -->
+<!-- 家計簿データ削除（共通認証フロー） -->
 <div class="settings-section danger-zone">
-  <h3 style="color:var(--danger)">🗑️ 全データ削除</h3>
+  <h3 style="color:var(--danger)">🗑️ 家計簿データ削除</h3>
   <p style="font-size:.8rem;color:var(--muted);margin-bottom:.75rem">
-    取引・ウォレット・カテゴリを含む<strong style="color:var(--danger)">すべてのデータ</strong>を削除します。元に戻せません。
+    取引・ウォレット・カテゴリを含む<strong style="color:var(--danger)">家計簿データ</strong>を削除します（2段階認証・パスキー・設定は残ります）。元に戻せません。
   </p>
   <?php if ($reauthDone === 'delete_all' && Security::reauthValid('delete_all')): ?>
   <div style="background:rgba(248,113,113,.1);border:1px solid rgba(248,113,113,.3);border-radius:8px;padding:.85rem">
     <p style="font-size:.85rem;color:var(--danger);font-weight:600;margin-bottom:.65rem">⚠️ 認証完了 — 最終確認</p>
     <form method="POST" action="<?= h($base) ?>index.php?page=settings"
-          onsubmit="return confirm('本当にすべてのデータを削除しますか？')">
+          onsubmit="return confirm('本当に家計簿データを削除しますか？')">
       <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
       <input type="hidden" name="action" value="delete_all_confirmed">
       <div class="form-group">
@@ -564,19 +631,19 @@ if ($reauthDone === 'settings_change' && Security::reauthValid('settings_change'
         <input type="text" name="confirm_text" required placeholder="DELETE" style="max-width:180px">
       </div>
       <div class="flex gap-sm">
-        <button type="submit" class="btn btn-danger">全データを削除する</button>
+        <button type="submit" class="btn btn-danger">家計簿データを削除する</button>
         <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-secondary">キャンセル</a>
       </div>
     </form>
   </div>
-  <?php elseif ($has2fa || $hasPasskey): ?>
+  <?php elseif ($hasAny2fa): ?>
   <button class="btn btn-danger btn-sm"
-          onclick="openReauthModal('delete_all','','🔐 全データ削除の認証','全データを削除するために認証してください。',<?= jse($hasPasskey) ?>)">
-    🗑️ 全データを削除する
+          onclick="openReauthModal('delete_all','','🔐 家計簿データ削除の認証','家計簿データを削除するために認証してください。',<?= jse($hasPasskey) ?>)">
+    🗑️ 家計簿データを削除する
   </button>
   <?php else: ?>
   <div style="font-size:.82rem;color:var(--muted)">
-    全データ削除には2段階認証（TOTP）またはパスキーの設定が必要です。
+    家計簿データ削除には2段階認証（TOTP）またはパスキーの設定が必要です。
     <a href="<?= h($base) ?>index.php?page=settings" style="color:var(--accent)">設定する</a>
   </div>
   <?php endif; ?>
@@ -628,25 +695,35 @@ function bindPasswordStrength(inputId, meterId, labelId){
 
 function generateStrongPasswordFor(inputId){
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%^&*()-_=+[]{}';
+  const limit = 256 - (256 % chars.length); // 剰余バイアスを避ける（棄却サンプリング）
   let out = '';
-  const bytes = new Uint8Array(20);
-  crypto.getRandomValues(bytes);
-  bytes.forEach(b => out += chars[b % chars.length]);
   const inp = document.getElementById(inputId);
   if (!inp) return;
+  if (window.crypto?.getRandomValues) {
+    while (out.length < 20) {
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      for (const b of bytes) {
+        if (b < limit) {
+          out += chars[b % chars.length];
+          if (out.length >= 20) break;
+        }
+      }
+    }
+  } else {
+    alert('このブラウザでは安全な乱数を利用できないため、パスワードを生成できません。');
+    return;
+  }
   inp.value = out;
   inp.dispatchEvent(new Event('input'));
   inp.focus();
   inp.select();
-  if (navigator.clipboard?.writeText) navigator.clipboard.writeText(out).catch(()=>{});
 }
 
 function copyPasswordValue(inputId){
   const inp = document.getElementById(inputId);
   if (!inp || !inp.value) { alert('コピーするパスワードがありません。'); return; }
-  navigator.clipboard.writeText(inp.value)
-    .then(()=>alert('パスワードをコピーしました。'))
-    .catch(()=>alert('コピーに失敗しました。'));
+  kkCopyText(inp.value, 'パスワードをコピーしました。');
 }
 
 bindPasswordStrength('pw-checker', 'pw-checker-meter', 'pw-checker-label');
@@ -655,7 +732,7 @@ bindPasswordStrength('new-password', 'new-password-meter', 'new-password-label')
 // data-copy 属性のワンクリックコピー（バックアップパスワード用）
 document.querySelectorAll('[data-copy]').forEach(el=>{
   el.addEventListener('click', ()=>{
-    navigator.clipboard.writeText(JSON.parse(el.dataset.copy)).catch(()=>{});
+    try { kkCopyText(JSON.parse(el.dataset.copy)); } catch (e) { alert('コピーできませんでした。'); }
   });
 });
 
@@ -678,7 +755,7 @@ document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{
       fd.append('csrf_token', <?= jse($_SESSION['csrf_token'] ?? '') ?>);
       fd.append('action', 'save_theme');
       fd.append('theme', r.value);
-      const res = await fetch('<?= h($base) ?>index.php?page=settings', {
+      const res = await fetch(<?= jse($base.'index.php?page=settings') ?>, {
         method:'POST', body:fd, headers:{'X-Requested-With':'XMLHttpRequest'}, credentials:'same-origin'
       });
       const json = await res.json();
@@ -686,10 +763,10 @@ document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{
         const msg = `${THEME_NAMES[r.value]||r.value}：保存しました`;
         st.textContent = msg; st.style.color = 'var(--income)';
         // sessionStorageに保存（タブ内ナビゲーション中は維持、タブ閉じで消える）
-        sessionStorage.setItem('kk_theme_saved', msg);
+        try { sessionStorage.setItem('kk_theme_saved', msg); } catch (e) {}
       } else {
         st.textContent = '保存に失敗しました'; st.style.color = 'var(--danger)';
-        sessionStorage.removeItem('kk_theme_saved');
+        try { sessionStorage.removeItem('kk_theme_saved'); } catch (e) {}
       }
     } catch(e) {
       st.textContent = '保存に失敗しました'; st.style.color = 'var(--danger)';
@@ -698,7 +775,7 @@ document.querySelectorAll('#theme-radios .theme-radio-label').forEach(lbl=>{
 });
 // ページ読み込み時にsessionStorageのメッセージを復元（タブ内遷移で設定画面に戻った時）
 (function(){
-  const msg = sessionStorage.getItem('kk_theme_saved');
+  let msg = null; try { msg = sessionStorage.getItem('kk_theme_saved'); } catch (e) {}
   if (msg) {
     const st = document.getElementById('theme-save-status');
     if (st) { st.textContent = msg; st.style.color = 'var(--income)'; }
@@ -750,7 +827,7 @@ async function registerPasskey(){
   try {
     const uid  = new Uint8Array(<?= jse(array_values(unpack('C*', pack('N', $uid)))) ?>);
     const ch   = _base64AnyToArrayBuffer(_pkRegisterChallenge);
-    const rpId = window.location.hostname;
+    const rpId = <?= jse(WebAuthn::rpId()) ?>;
     const cred = await navigator.credentials.create({ publicKey: {
       challenge: ch,
       rp: { name: 'お小遣い帳', id: rpId },
@@ -759,14 +836,13 @@ async function registerPasskey(){
         name: <?= jse($username) ?>,
         displayName: <?= jse($username) ?>,
       },
-      // alg: -7 (ES256), -257 (RS256), -37 (PS256) の順で優先
+      // alg: -7 (ES256), -257 (RS256) の順で優先（サーバ側で検証できる方式のみ）
       pubKeyCredParams: [
         { type: 'public-key', alg: -7   },
         { type: 'public-key', alg: -257 },
-        { type: 'public-key', alg: -37  },
       ],
       authenticatorSelection: {
-        userVerification: 'preferred',
+        userVerification: <?= jse(WebAuthn::requireUv() ? 'required' : 'preferred') ?>,
         // Firefox Android は residentKey: 'required' が通らない場合がある
         residentKey: 'preferred',
         requireResidentKey: false,
@@ -850,24 +926,6 @@ function startExportPeriod(){
     hp, {period_from: from, period_to: to});
 }
 
-// 再認証完了後、保留中の設定操作を自動実行
-<?php if ($settingsIntent === 'setup_totp'): ?>
-setTimeout(function(){
-  const f = document.getElementById('setupTotpForm');
-  if (f) f.submit();
-}, 300);
-<?php elseif ($settingsIntent === 'disable_totp'): ?>
-setTimeout(function(){
-  const f = document.getElementById('disableTotpForm');
-  if (f) f.submit();
-}, 300);
-<?php elseif ($settingsIntent === 'delete_passkey'): ?>
-setTimeout(function(){
-  const f = document.getElementById('deletePasskeyForm');
-  if (f) f.submit();
-}, 300);
-<?php endif; ?>
-
 // reauth_step=auth の場合は自動でモーダルを開く（インポート等で認証が必要な場合）
 <?php
 $reauthStep    = $_GET['reauth_step'] ?? '';
@@ -877,7 +935,7 @@ $reauthTitles  = [
   'backup_full'  => ['🔐 バックアップの認証',  'バックアップを開始するために認証してください。'],
   'backup_wallet'=> ['🔐 エクスポートの認証', 'ウォレット別CSVをエクスポートするために認証してください。'],
   'backup_period'=> ['🔐 エクスポートの認証', '期間別CSVをエクスポートするために認証してください。'],
-  'delete_all'   => ['🔐 全データ削除の認証', '全データを削除するために認証してください。'],
+  'delete_all'   => ['🔐 家計簿データ削除の認証', '家計簿データを削除するために認証してください。'],
   'password_change' => ['🔐 パスワード変更の認証', 'パスワードを変更するために認証してください。'],
   'delete_wallet'   => ['🔐 ウォレット削除の認証', 'ウォレットを削除するために認証してください。'],
   'settings_change' => ['🔐 設定変更の認証', '設定を変更するために認証してください。'],
@@ -893,7 +951,12 @@ if ($reauthStep === 'auth' && $reauthPurpose && isset($reauthTitles[$reauthPurpo
       <?= jse($_SESSION['reauth_extra'] ?? '') ?>,
       <?= jse($rtitle) ?>,
       <?= jse($rdesc) ?>,
-      <?= jse($hasPasskey) ?>
+      <?= jse($hasPasskey) ?>,
+      {
+        wallet_id: <?= jse((string)($_SESSION['reauth_export_wallet_id'] ?? '')) ?>,
+        period_from: <?= jse((string)($_SESSION['reauth_export_period_from'] ?? '')) ?>,
+        period_to: <?= jse((string)($_SESSION['reauth_export_period_to'] ?? '')) ?>
+      }
     );
   });
 })();

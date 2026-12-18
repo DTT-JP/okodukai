@@ -11,6 +11,7 @@ $cm           = new CategoryModel();
 $transactions = $tm->getMonthlyWithWalletBalances($uid, $year, $month);
 $summary      = $tm->getMonthlySummary($uid, $year, $month);
 $wallets      = $wm->getActive($uid);
+$allWallets   = $wm->getAll($uid);
 $categories   = $cm->getAll($uid);
 [$prev, $next] = prevNextMonth($year, $month);
 $today = date('Y-m-d');
@@ -254,8 +255,8 @@ $today = date('Y-m-d');
         <label>ウォレット</label>
         <select name="wallet_id" required>
           <option value="">選択してください</option>
-          <?php foreach ($wallets as $w): ?>
-          <option value="<?= $w['id'] ?>"><?= walletTypeIcon($w['type']) ?> <?= h($w['name']) ?></option>
+          <?php foreach ($allWallets as $w): ?>
+          <option value="<?= $w['id'] ?>"><?= walletTypeIcon($w['type']) ?> <?= h($w['name']) ?><?= $w['is_active'] ? '' : '（非表示）' ?></option>
           <?php endforeach; ?>
         </select>
       </div>
@@ -297,13 +298,15 @@ function updateDisplay(){
 updateDisplay();
 window.addEventListener('resize', updateDisplay);
 
-// 追加モーダル初期フィルタ（支出のみ）
-const addM = document.getElementById('modal-add');
-if(addM) filterCategories(addM, 'expense');
+// 追加モーダル初期フィルタ（支出のみ）。共通関数はレイアウト末尾で定義されるため DOMContentLoaded 後に実行
+document.addEventListener('DOMContentLoaded', () => {
+  const addM = document.getElementById('modal-add');
+  if(addM) filterCategories(addM, 'expense');
 
-// 編集モーダルのカテゴリフィルタ
-document.querySelectorAll('#modal-edit input[name="type"]').forEach(r=>{
-  r.addEventListener('change',()=>filterCategories(document.getElementById('modal-edit'), r.value));
+  // 編集モーダルのカテゴリフィルタ
+  document.querySelectorAll('#modal-edit input[name="type"]').forEach(r=>{
+    r.addEventListener('change',()=>filterCategories(document.getElementById('modal-edit'), r.value));
+  });
 });
 </script>
 

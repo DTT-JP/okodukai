@@ -7,6 +7,7 @@
 ini_set('display_errors', '0');
 ini_set('display_startup_errors', '0');
 error_reporting(E_ALL);
+if (function_exists('mb_internal_encoding')) mb_internal_encoding('UTF-8');
 
 /** 起動不能時の汎用500（詳細はサーバログのみ） */
 function bootFatal(string $logMessage): never {
@@ -39,8 +40,53 @@ try {
 }
 unset($__candidates, $__c, $__configPath);
 
+// 旧バージョンの config.php でも起動できるよう、新設定の既定値を補う（既存データとの互換）
+foreach ([
+    'CONFIG_LOG_FILE'           => '',
+    'PENDING_LIFETIME'          => 900,
+    'TRUST_PROXY'               => false,
+    'SESSION_ABSOLUTE_LIFETIME'  => 21600,
+    'SESSION_LIFETIME'          => 3600,
+    'DB_CHARSET'                => 'utf8mb4',
+    'APP_NAME'                  => 'お小遣い帳',
+    'APP_VERSION'               => '0.0.0',
+] as $__name => $__default) {
+    if (!defined($__name)) define($__name, $__default);
+}
+unset($__name, $__default);
+if (!defined('LEGACY_SYSTEM_ENCRYPTION_KEY')) {
+    define('LEGACY_SYSTEM_ENCRYPTION_KEY', SYSTEM_ENCRYPTION_KEY);
+}
+
+// 既定のプレースホルダ鍵では起動しない（DB流出時に全データを復号されるため）。
+// ただし環境変数で明示的に指定された場合は、旧データ互換のため運用者の判断として許可する。
+$__explicitKey = getenv('OKODUKAI_SYSTEM_KEY');
+if (SYSTEM_ENCRYPTION_KEY === ''
+    || (SYSTEM_ENCRYPTION_KEY === 'YOUR_SUPER_SECRET_SYSTEM_KEY_CHANGE_THIS_32CH'
+        && $__explicitKey !== SYSTEM_ENCRYPTION_KEY)) {
+    bootFatal('SYSTEM_ENCRYPTION_KEY が未設定または既定値です。OKODUKAI_SYSTEM_KEY を設定してください。');
+}
+unset($__explicitKey);
+if (strlen(SYSTEM_ENCRYPTION_KEY) < 32) {
+    error_log('SECURITY WARNING: SYSTEM_ENCRYPTION_KEY is shorter than 32 characters.');
+}
+
+// DBパスワードも既定プレースホルダのままでは起動しない（環境変数で明示指定された場合を除く）
+$__explicitDbPass = getenv('OKODUKAI_DB_PASS');
+if (defined('DB_PASS') && DB_PASS === 'YOUR_DB_PASSWORD' && $__explicitDbPass !== DB_PASS) {
+    bootFatal('DB_PASS が既定値です。OKODUKAI_DB_PASS を設定してください。');
+}
+unset($__explicitDbPass);
+if (!defined('PASSWORD_ARGON2ID')) {
+    bootFatal('この PHP は Argon2id に非対応です（libargon2 が必要）。');
+}
+foreach (['openssl', 'mbstring'] as $__ext) {
+    if (!extension_loaded($__ext)) bootFatal("{$__ext} 拡張が必要です。");
+}
+unset($__ext);
+
 // ログ出力先（既定: アプリ位置の2つ上の log/）
-define('APP_ERROR_LOG', CONFIG_LOG_FILE !== '' ? CONFIG_LOG_FILE : dirname(__DIR__, 3) . '/log/okodukai.log');
+define('APP_ERROR_LOG', (string)CONFIG_LOG_FILE !== '' ? (string)CONFIG_LOG_FILE : dirname(__DIR__, 3) . '/log/okodukai.log');
 
 /**
  * クライアントIP。通常は REMOTE_ADDR。TRUST_PROXY=1 のときのみ、直前のプロキシが付与した
@@ -62,7 +108,8 @@ function clientIp(): string {
 /** HTTPS判定（X-Forwarded-Proto は TRUST_PROXY 設定時のみ信頼） */
 function isHttps(): bool {
     if (!empty($_SERVER['HTTPS']) && strtolower((string)$_SERVER['HTTPS']) !== 'off') return true;
-    if (TRUST_PROXY && strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https') return true;
+    if (defined('TRUST_PROXY') && TRUST_PROXY
+        && strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https') return true;
     return false;
 }
 
@@ -72,11 +119,21 @@ if (!headers_sent()) {
     header('X-Frame-Options: DENY');
     header('Referrer-Policy: no-referrer');
     header('Permissions-Policy: geolocation=(), camera=(), microphone=()');
+    header('Cache-Control: no-store');
     header("Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com https://cdn.jsdelivr.net; img-src 'self' data:; connect-src 'self'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'; object-src 'none'");
     if (isHttps()) header('Strict-Transport-Security: max-age=31536000; includeSubDomains');
 }
 
 // セキュアなセッション設定
+// session.auto_start=1 等で既にセッションが始まっている場合は、IDとデータを維持したまま閉じ、
+// 安全な設定を適用して同じIDで開始し直す（ログイン状態を失わない）。
+$__existingSessionId   = '';
+$__existingSessionName = '';
+if (session_status() === PHP_SESSION_ACTIVE) {
+    $__existingSessionId   = session_id();
+    $__existingSessionName = session_name();
+    session_write_close();
+}
 ini_set('session.use_strict_mode', '1');
 ini_set('session.use_only_cookies', '1');
 ini_set('session.gc_maxlifetime', (string)SESSION_ABSOLUTE_LIFETIME);
@@ -87,8 +144,15 @@ session_set_cookie_params([
     'httponly' => true,
     'samesite' => 'Lax',
 ]);
-session_name('KAKEIBO_SID');
-session_start();
+session_name($__existingSessionName !== ''
+    ? $__existingSessionName
+    : (defined('SESSION_COOKIE_NAME') ? (string)SESSION_COOKIE_NAME : 'KAKEIBO_SID'));
+// 事前に開始されていたセッションは同じID・データのまま引き継ぐ
+if ($__existingSessionId !== '') session_id($__existingSessionId);
+if (session_start() !== true) {
+    bootFatal('セッションを開始できませんでした（保存先の権限を確認してください）。');
+}
+unset($__existingSessionId, $__existingSessionName);
 
 // 出力をバッファリング: 途中で例外（復号失敗＝改ざん検知など）が起きたとき、描画途中のページを破棄してクリーンな500を返すため
 ob_start();
@@ -108,16 +172,56 @@ require_once __DIR__ . '/totp.php';
  * それでも書けない場合は PHP の error_log にフォールバック（黙って消えない）。
  */
 function appLog(string $level, string $message): void {
-    $clean = static fn(string $s): string => substr(preg_replace('/[\x00-\x1F\x7F]+/', ' ', $s) ?? '', 0, 500);
+    $clean = static function (string $s): string {
+        $s = preg_replace('/[\x00-\x1F\x7F]+/', ' ', $s) ?? '';
+        $s = mb_convert_encoding($s, 'UTF-8', 'UTF-8'); // 不正なバイト列を置換
+        return mb_substr($s, 0, 500, 'UTF-8');
+    };
     $line = sprintf("[%s] [%s] %s | ip=%s | uri=%s\n",
         date('Y-m-d H:i:s'), strtoupper($level), $clean($message),
         $clean(clientIp() ?: '-'),
         $clean(strtok((string)($_SERVER['REQUEST_URI'] ?? '-'), '?') ?: '-'));
     $dir = dirname(APP_ERROR_LOG);
     if (!is_dir($dir)) @mkdir($dir, 0750, true);
-    if (is_dir($dir) && @file_put_contents(APP_ERROR_LOG, $line, FILE_APPEND | LOCK_EX) !== false) return;
+    if (is_dir($dir) && @file_put_contents(APP_ERROR_LOG, $line, FILE_APPEND | LOCK_EX) !== false) {
+        @chmod(APP_ERROR_LOG, 0640); // ログに IP/URI が入るため他ユーザーから読めないようにする
+        return;
+    }
     error_log(rtrim($line));
 }
+
+// 放置された一時ファイル（インポートCSV・バックアップ作業ディレクトリ）の簡易掃除。
+// セッションが自然GCされるとアプリ側の削除処理が走らないため、低確率で6時間超の残骸を消す。
+try {
+    if (random_int(1, 50) === 1) {
+        $tmpRoot = sys_get_temp_dir();
+        $cutoff  = time() - 6 * 3600; // 実行中のバックアップ等を巻き込まないよう十分な猶予を取る
+        $targets = array_merge(
+            (array)glob($tmpRoot.'/kakeibo_import_*'),
+            (array)glob($tmpRoot.'/kakeibo_[0-9]*')
+        );
+        foreach ($targets as $target) {
+            if (!is_string($target) || is_link($target)) continue; // symlink は辿らない
+            $mtime = @filemtime($target);
+            if ($mtime === false || $mtime >= $cutoff) continue;
+            // 自分（Webサーバ実行ユーザー）が作ったものだけを対象にする。euid が不明なら掃除しない
+            $euid = function_exists('posix_geteuid') ? posix_geteuid() : null;
+            if ($euid === null) continue;
+            $owner = @fileowner($target);
+            if ($owner === false || $owner !== $euid) continue;
+            if (is_file($target)) { @unlink($target); continue; }
+            // /tmp は sticky bit 付きのため、他ユーザーがこのエントリを symlink に差し替えることはできない。
+            // 直下の通常ファイルだけ削除する（再帰はしない）。
+            if (is_dir($target)) {
+                foreach ((array)glob($target.'/*') as $inner) {
+                    if (!is_string($inner) || is_link($inner) || !is_file($inner)) continue;
+                    if (@fileowner($inner) === $euid) @unlink($inner);
+                }
+                @rmdir($target);
+            }
+        }
+    }
+} catch (Throwable $e) { /* 掃除失敗は無視 */ }
 
 /** エラーページ表示（同階層の {code}.html を優先） */
 function renderHttpErrorPage(int $statusCode, ?string $safeMessage = null): never {
@@ -125,13 +229,20 @@ function renderHttpErrorPage(int $statusCode, ?string $safeMessage = null): neve
     $root = dirname(__DIR__);
     $file = $root . '/' . $statusCode . '.html';
     if (is_file($file)) {
-        header('Content-Type: text/html; charset=UTF-8');
-        readfile($file);
+        if (!headers_sent()) header('Content-Type: text/html; charset=UTF-8');
+        $html = (string)file_get_contents($file);
+        // 静的ページ内の相対リンクを、現在のアプリベースに合わせる
+        $base = h(appBase());
+        echo str_replace(
+            ['href="index.php?page=login"', 'href="index.php"'],
+            ['href="'.$base.'index.php?page=login"', 'href="'.$base.'index.php"'],
+            $html
+        );
         exit;
     }
     $msg = $safeMessage ?: 'エラーが発生しました。時間をおいて再度お試しください。';
     echo '<!doctype html><html lang="ja"><meta charset="UTF-8"><title>エラー</title><body>'
-        .'<h1>エラーが発生しました</h1><p>'.h($msg).'</p><p><a href="index.php">index.phpに戻る</a></p></body></html>';
+        .'<h1>エラーが発生しました</h1><p>'.h($msg).'</p><p><a href="'.h(appBase()).'index.php">index.phpに戻る</a></p></body></html>';
     exit;
 }
 
@@ -142,6 +253,15 @@ set_error_handler(function (int $severity, string $message, string $file, int $l
 set_exception_handler(function (Throwable $e): void {
     appLog('error', sprintf('%s: %s in %s:%d', get_class($e), $e->getMessage(), basename($e->getFile()), $e->getLine()));
     while (ob_get_level() > 0) @ob_end_clean(); // 描画途中の出力を破棄
+    // リクエスト途中でパスワード変更が完了した等でセッションが失効している場合は、
+    // 復号失敗を 500 にせずログイン画面へ戻す（データは変更されていない）。
+    if (!headers_sent()) {
+        try {
+            if (Auth::forceExpireIfStale()) redirect('index.php?page=login');
+        } catch (Throwable $e2) {
+            appLog('error', 'stale-session recovery failed: ' . get_class($e2));
+        }
+    }
     renderHttpErrorPage(500, 'エラーが発生しました。');
 });
 register_shutdown_function(function (): void {
@@ -198,7 +318,8 @@ function rotateCsrfToken(): void {
 /** CSRF検証（不正は 403） */
 function verifyCsrf(): void {
     $token = $_POST['csrf_token'] ?? '';
-    if (!is_string($token) || !hash_equals((string)($_SESSION['csrf_token'] ?? ''), $token)) {
+    if (!is_string($token) || $token === ''
+        || !hash_equals((string)($_SESSION['csrf_token'] ?? ''), $token)) {
         renderHttpErrorPage(403);
     }
 }

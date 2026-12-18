@@ -49,25 +49,6 @@ final class Security {
     }
 
     /**
-     * WebAuthnチャレンジを消費（5分TTL + バイナリ比較 + 使い捨て）
-     * $providedB64 は base64url / base64(std) のどちらでも受け付ける
-     */
-    public static function consumeChallenge(string $ctx, string $providedB64): bool {
-        $cur = $_SESSION['wa_challenges'][$ctx] ?? null;
-        // 成否に関わらず即時削除（リプレイ防止・使い捨て）
-        unset($_SESSION['wa_challenges'][$ctx]);
-
-        if (!is_array($cur) || !isset($cur['c'], $cur['t'])) return false;
-        if ((time() - (int)$cur['t']) >= self::CHALLENGE_TTL) return false;
-
-        $stored = self::decodeBase64Either((string)$cur['c']);
-        $given  = self::decodeBase64Either($providedB64);
-        if ($stored === null || $given === null || $stored === '') return false;
-
-        return hash_equals($stored, $given);
-    }
-
-    /**
      * WebAuthnチャレンジを消費せず取得（5分超過はnull）
      */
     public static function peekChallenge(string $ctx): ?string {
@@ -123,23 +104,6 @@ final class Security {
     public static function rate(string $name, ?string $subject = null): RateBucket {
         return new RateBucket($name, $subject);
     }
-
-    /**
-     * base64url / base64(std) 双方をバイナリへデコード（失敗はnull）
-     * WebAuthnのchallengeはbase64url(パディング無し)で送られてくるため両対応する
-     */
-    private static function decodeBase64Either(string $s): ?string {
-        $s = trim($s);
-        if ($s === '') return null;
-        // urlsafe文字を標準文字へ正規化（パディングは後で補う）
-        $s = strtr($s, '-_', '+/');
-        if (preg_match('/^[A-Za-z0-9+\/]+={0,2}$/', $s) !== 1) return null;
-        $rem = strlen($s) % 4;
-        if ($rem === 1) return null;
-        if ($rem > 0) $s .= str_repeat('=', 4 - $rem);
-        $bin = base64_decode($s, true);
-        return ($bin === false) ? null : $bin;
-    }
 }
 
 /**
@@ -150,25 +114,26 @@ final class Security {
  */
 final class RateBucket {
     private const CONFIG = [
-        'pw'       => ['max' => 6,  'window' => 900],
-        'pw_user'  => ['max' => 20, 'window' => 900],
-        'pwverify' => ['max' => 6,  'window' => 900],
-        'otp'      => ['max' => 6,  'window' => 900],
-        'reauth'   => ['max' => 8,  'window' => 600],
-        'register' => ['max' => 10, 'window' => 3600],
+        'pw'       => ['max' => 6,  'window' => 900, 'lock_max' => 300], // 共有IPの巻き添えを抑える
+        'pw_user'  => ['max' => 20, 'window' => 900, 'lock_max' => 300], // 共有ロックによるDoSを抑える
+        'pwverify' => ['max' => 6,  'window' => 900, 'lock_max' => 300],
+        'otp'      => ['max' => 6,  'window' => 900, 'lock_max' => 300],
+        'reauth'   => ['max' => 8,  'window' => 600, 'lock_max' => 300],
+        'register' => ['max' => 10, 'window' => 3600, 'lock_max' => 300], // 共有IPの巻き添えを抑える
     ];
     private const LOCK_BASE = 120;
-    private const LOCK_MAX  = 1800;
 
     private string $key;
     private int $max;
     private int $window;
+    private int $lockMax;
     private bool $dbFailed = false;
 
     public function __construct(string $name, ?string $subject = null) {
         $cfg = self::CONFIG[$name] ?? self::CONFIG['pw'];
         $this->max    = $cfg['max'];
         $this->window = $cfg['window'];
+        $this->lockMax = (int)($cfg['lock_max'] ?? 300);
         if ($subject !== null) {
             $this->key = $name . '|s|' . hash('sha256', $subject);
         } else {
@@ -190,27 +155,71 @@ final class RateBucket {
         return $left > 0 ? $left : 0;
     }
 
+    /** 試行を1回計上する（成功・失敗の区別なく上限に数える用途） */
+    public function recordAttempt(): void {
+        $this->bump();
+    }
+
     public function recordFailure(): void {
-        $state = $this->state();
+        $this->bump();
+    }
+
+    private function bump(): void {
         if ($this->dbFailed) return;
-        $now = time();
-        $failures = (int)$state['failures'];
-        $last     = (int)$state['last_attempt'];
-        if ($last > 0 && ($now - $last) > $this->window) $failures = 0;
-        $failures++;
-        $lockedUntil = 0;
-        if ($failures >= $this->max) {
-            $exp  = min($failures - $this->max, 10);
-            $lockedUntil = $now + min(self::LOCK_BASE * (1 << $exp), self::LOCK_MAX);
-        }
+        $now    = time();
+        $nowStr = date('Y-m-d H:i:s', $now);
+        $db     = null;
+        $own    = false;
         try {
-            Database::getInstance()->prepare(
-                'INSERT INTO login_attempts (bucket, failures, locked_until, last_attempt) VALUES (?, ?, ?, ?)
-                 ON DUPLICATE KEY UPDATE failures=VALUES(failures), locked_until=VALUES(locked_until), last_attempt=VALUES(last_attempt)'
-            )->execute([$this->key, $failures, $lockedUntil > 0 ? date('Y-m-d H:i:s', $lockedUntil) : null, date('Y-m-d H:i:s', $now)]);
+            $db  = Database::getInstance();
+            $own = !$db->inTransaction();
+            if ($own) $db->beginTransaction();
+            // 行ロックして加算する（read→overwrite によるロストアップデートを防ぐ）
+            $sql = 'SELECT failures, locked_until, last_attempt FROM login_attempts WHERE bucket=?';
+            if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') $sql .= ' FOR UPDATE';
+            $st = $db->prepare($sql);
+            $st->execute([$this->key]);
+            $row = $st->fetch();
+
+            $failures = $row ? (int)$row['failures'] : 0;
+            $last     = ($row && !empty($row['last_attempt'])) ? (int)strtotime((string)$row['last_attempt']) : 0;
+            $locked   = ($row && !empty($row['locked_until'])) ? (int)strtotime((string)$row['locked_until']) : 0;
+            if ($last > 0 && ($now - $last) > $this->window) $failures = 0;
+            $failures++;
+            $newLock = 0;
+            if ($failures >= $this->max) {
+                $exp     = min($failures - $this->max, 10);
+                $newLock = $now + min(self::LOCK_BASE * (1 << $exp), $this->lockMax);
+            }
+            $lockedUntil = max($locked > $now ? $locked : 0, $newLock);
+            $lockStr     = $lockedUntil > 0 ? date('Y-m-d H:i:s', $lockedUntil) : null;
+
+            if ($row) {
+                $db->prepare('UPDATE login_attempts SET failures=?, locked_until=?, last_attempt=? WHERE bucket=?')
+                    ->execute([$failures, $lockStr, $nowStr, $this->key]);
+            } else {
+                $db->prepare('INSERT INTO login_attempts (bucket, failures, locked_until, last_attempt) VALUES (?,?,?,?)')
+                    ->execute([$this->key, $failures, $lockStr, $nowStr]);
+            }
+            if ($own) $db->commit();
         } catch (Throwable $e) {
+            if ($own && $db instanceof PDO) DbTx::safeRollback($db);
             appLog('error', 'RateBucket write failed: ' . get_class($e));
             $this->dbFailed = true;
+        }
+        // 期限切れバケットの簡易GC（毎回ではなく低確率・失敗は無視。外側トランザクション内では行わない）
+        if ($own) {
+            try {
+                if (random_int(1, 50) === 1) {
+                    $cutoff = date('Y-m-d H:i:s', $now - 7 * 86400);
+                    Database::getInstance()->prepare(
+                        'DELETE FROM login_attempts
+                         WHERE (last_attempt IS NULL OR last_attempt < ?)
+                           AND (locked_until IS NULL OR locked_until < ?)
+                         LIMIT 500'
+                    )->execute([$cutoff, $cutoff]);
+                }
+            } catch (Throwable $e) { /* GC失敗は無視 */ }
         }
     }
 

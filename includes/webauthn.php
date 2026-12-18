@@ -17,9 +17,9 @@
  *  認証 (verifyAssertion):
  *    - clientDataJSON の type が "webauthn.get" であること
  *    - チャレンジ・origin の一致
- *    - rpIdHash === sha256(HTTP_HOST)、UP フラグの立っていること
+ *    - rpIdHash === sha256(WEBAUTHN_RP_ID または Host)
  *    - authData . sha256(clientDataJSON) に対する ECDSA/RSA 署名の検証
- *    - 署名回数 (signCount) の単調増加チェック（複製検知）
+ *    - 署名回数 (signCount) の確認。後退時は警告を返し、保存値は後退させない（同期パスキー対応）
  *
  * gmp / composer / 外部ライブラリは使用しない。
  * 公開鍵の組み立ては DER を手動生成し、検証は openssl 拡張のみに依存する。
@@ -36,8 +36,8 @@ final class WebAuthn
      */
     private const EC2_SPKI_PREFIX = '3059301306072a8648ce3d020106082a8648ce3d030107034200';
 
-    /** credentialId 長の妥当性上限（過大入力を避ける） */
-    private const MAX_CREDENTIAL_ID_LEN = 4096;
+    /** credentialId 長の妥当性上限（WebAuthn 仕様の最大 1023 バイト） */
+    private const MAX_CREDENTIAL_ID_LEN = 1023;
 
     /** バイナリを base64url（パディングなし）へ変換する */
     public static function base64urlEncode(string $bin): string
@@ -82,7 +82,8 @@ final class WebAuthn
 
         // 念のため PEM がそのまま渡された場合も受け付ける（契約外だが安全側）。
         if (strpos($attestationOrPk, '-----BEGIN') !== false) {
-            if (@openssl_pkey_get_public($attestationOrPk) !== false) {
+            $pub = @openssl_pkey_get_public($attestationOrPk);
+            if ($pub !== false && self::isSupportedPublicKey($pub)) {
                 return ['ok' => true, 'pem' => $attestationOrPk, 'signCount' => 0, 'credId' => '', 'error' => ''];
             }
             return self::registrationFailure('openssl公開鍵形式非対応');
@@ -98,7 +99,9 @@ final class WebAuthn
         // 呼出側はクライアントの rawId / id を credential_id として保存すること。
         if (ord($raw[0]) === 0x30) {
             $spkiPem = self::derToPem($raw);
-            if (@openssl_pkey_get_public($spkiPem) !== false) {
+            $pub = @openssl_pkey_get_public($spkiPem);
+            // サーバが検証できる鍵（P-256 EC または RSA）だけを受け付ける
+            if ($pub !== false && self::isSupportedPublicKey($pub)) {
                 $pem = $spkiPem;
             }
         }
@@ -150,7 +153,7 @@ final class WebAuthn
      * @param string $clientDataJSONB64 クライアントの clientDataJSON (base64)
      * @param string $authDataB64   クライアントの authenticatorData (base64)
      * @param string $signatureB64  クライアントの signature (base64)
-     * @return array{ok:bool,signCount:int,error:string}
+     * @return array{ok:bool,signCount:int,signCountWarning?:bool,error:string}
      */
     public static function verifyAssertion(string $storedKey, int $storedCount, string $challengeB64,
         string $clientDataJSONB64, string $authDataB64, string $signatureB64): array
@@ -185,6 +188,10 @@ final class WebAuthn
         if ((ord($authData[32]) & 0x01) === 0) {
             return self::assertionFailure('ユーザー確認が完了していません。', $storedCount);
         }
+        // flags bit2 (UV): 生体認証/PIN 等。設定で必須にできる。
+        if (self::requireUv() && (ord($authData[32]) & 0x04) === 0) {
+            return self::assertionFailure('ユーザー確認（生体認証/PIN）が必要です。', $storedCount);
+        }
 
         $newCount = self::readU32($authData, 33);
 
@@ -211,14 +218,11 @@ final class WebAuthn
         }
 
         // 署名回数（カウンタ）の検証。0 は「未記録」として扱う。
-        if ($storedCount > 0 && $newCount === 0) {
-            return self::assertionFailure('このパスキーは署名回数を記録していません', $storedCount);
-        }
-        if ($storedCount > 0 && $newCount <= $storedCount) {
-            return self::assertionFailure('クレデンシャルの複製の可能性があります', $storedCount);
-        }
+        // 同期パスキー（iCloud/Google等）では端末間でカウンタが単調増加しないことがあるため、
+        // 減少は拒否せず警告として返し、保存値は後退させない（クローン検知の補助情報として監査ログに残す）。
+        $signCountWarning = ($storedCount > 0 && $newCount <= $storedCount);
 
-        return ['ok' => true, 'signCount' => $newCount, 'error' => ''];
+        return ['ok' => true, 'signCount' => max($storedCount, $newCount), 'signCountWarning' => $signCountWarning, 'error' => ''];
     }
 
     // ------------------------------------------------------------------
@@ -289,7 +293,7 @@ final class WebAuthn
      */
     private static function originMatches(string $origin): bool
     {
-        // 設定(OKODUKAI_ORIGIN)があればそれと完全一致。無ければ「実際の接続スキーム + Host」と完全一致。
+        // 設定(WEBAUTHN_ORIGIN)があればそれと完全一致。無ければ「実際の接続スキーム + Host」と完全一致。
         // http/https の差異は、ループバック(localhost/127.0.0.1)での開発時のみ許容する。
         $configured = defined('WEBAUTHN_ORIGIN') ? (string)WEBAUTHN_ORIGIN : '';
         if ($configured !== '') {
@@ -311,12 +315,12 @@ final class WebAuthn
         return false;
     }
 
-    /** RP ID（設定 OKODUKAI_RP_ID 優先、無ければ Host からポートを除いたもの） */
-    private static function rpId(): string
+    /** RP ID（設定 WEBAUTHN_RP_ID 優先、無ければ Host からポートを除いたもの）。クライアントJSにも同じ値を渡す */
+    public static function rpId(): string
     {
         $configured = defined('WEBAUTHN_RP_ID') ? (string)WEBAUTHN_RP_ID : '';
-        if ($configured !== '') return $configured;
-        return (string)preg_replace('/(?::\d+)$/', '', (string)($_SERVER['HTTP_HOST'] ?? ''));
+        if ($configured !== '') return strtolower($configured);
+        return strtolower((string)preg_replace('/(?::\d+)$/', '', (string)($_SERVER['HTTP_HOST'] ?? '')));
     }
 
     /** origin 文字列から host(:port) 部分だけを取り出す。http/https 以外は null。 */
@@ -330,6 +334,25 @@ final class WebAuthn
             return null;
         }
         return $m[2];
+    }
+
+    /** サーバ側でユーザー確認（UV: 生体認証/PIN）を必須にするか */
+    public static function requireUv(): bool
+    {
+        return defined('WEBAUTHN_REQUIRE_UV') && (bool)WEBAUTHN_REQUIRE_UV;
+    }
+
+    /** サーバ側で署名検証できる公開鍵か（P-256 EC または RSA） */
+    private static function isSupportedPublicKey($pubKey): bool
+    {
+        $det = openssl_pkey_get_details($pubKey);
+        if ($det === false) {
+            return false;
+        }
+        if ($det['type'] === OPENSSL_KEYTYPE_EC) {
+            return ($det['ec']['curve_name'] ?? '') === 'prime256v1';
+        }
+        return $det['type'] === OPENSSL_KEYTYPE_RSA;
     }
 
     // ------------------------------------------------------------------

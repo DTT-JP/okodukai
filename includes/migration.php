@@ -41,6 +41,12 @@ final class MigrationGate {
     private string $lockToken = '';
 
     private const LEGACY_COND = "{col} IS NOT NULL AND {col} <> '' AND {col} NOT LIKE 'v3:%'";
+    /** NOT NULL 列（空文字セルは移行時に明示エラーにする） */
+    private const NON_NULLABLE = [
+        ['wallets', 'name_enc'], ['categories', 'name_enc'],
+        ['transactions', 'amount_enc'], ['transactions', 'description_enc'],
+        ['user_2fa', 'secret_enc'],
+    ];
 
     public function __construct() {
         $this->db  = Database::getInstance();
@@ -53,19 +59,37 @@ final class MigrationGate {
         }
     }
 
-    private static function cond(string $col): string { return str_replace('{col}', $col, self::LEGACY_COND); }
+    private static function cond(string $col, string $tbl = ''): string {
+        $c = str_replace('{col}', $col, self::LEGACY_COND);
+        // 無効化済みの2FA行は移行対象外（壊れた秘密で移行全体を止めない）
+        if ($tbl === 'user_2fa') $c .= ' AND enabled = 1';
+        return $c;
+    }
 
     /** 開始: ロック取得 → 前回の積み残しを破棄 → 対象セル数を数える */
     public function init(): array {
         if (!$this->acquireLock()) return ['ok'=>true,'busy'=>true];
         $this->clearStaging();
+        // 旧版の障害で残った「NOT NULL 列なのに空文字」のセルは黙って飛ばさず明示エラーにする
+        $empty = 0;
+        foreach (self::NON_NULLABLE as [$tbl, $col]) {
+            $extra = $tbl === 'user_2fa' ? ' AND enabled=1' : '';
+            $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=?{$extra} AND {$col}=''");
+            $st->execute([$this->uid]);
+            $empty += (int)$st->fetchColumn();
+        }
+        if ($empty > 0) {
+            Audit::log('migration_failed', $this->uid, 'empty required cells');
+            $this->releaseLock();
+            return ['ok'=>true,'failed'=>true,'reason'=>'empty'];
+        }
         $total = 0;
         foreach (self::SPEC as [$tbl, , $col]) {
-            $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col));
+            $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col, $tbl));
             $st->execute([$this->uid]);
             $total += (int)$st->fetchColumn();
         }
-        $_SESSION['mig_state'] = ['total'=>$total, 'done'=>0, 'spec'=>0, 'cursor'=>0, 'staged'=>false];
+        $_SESSION['mig_state'] = ['total'=>$total, 'done'=>0, 'spec'=>0, 'cursor'=>0, 'staged'=>($total === 0)];
         unset($_SESSION['mig_failed']);
         Audit::log('migration_start', $this->uid, "cells=$total");
         return ['ok'=>true,'total'=>$total,'done'=>0,'complete'=>($total === 0)];
@@ -85,9 +109,9 @@ final class MigrationGate {
                 [$tbl, $field, $col] = self::SPEC[$state['spec']];
                 $st = $this->db->prepare(
                     "SELECT id, {$col} AS enc_val" . Encryption::bindColumns($tbl) .
-                    " FROM {$tbl} WHERE user_id=? AND id>? AND " . self::cond($col) .
+                    " FROM {$tbl} WHERE user_id=? AND id>? AND " . self::cond($col, $tbl) .
                     " ORDER BY id LIMIT " . (int)$budget);
-                $st->execute([$this->uid, $state['cursor']]);
+                $st->execute([$this->uid, (int)$state['cursor']]);
                 $rows = $st->fetchAll();
                 if (!$rows) { $state['spec']++; $state['cursor'] = 0; continue; }
 
@@ -110,7 +134,7 @@ final class MigrationGate {
             }
             $this->db->commit();
         } catch (Throwable $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            DbTx::safeRollback($this->db);
             return $this->abort('batch exception ' . get_class($e) . ': ' . $e->getMessage(), 'system');
         }
         $complete = $state['spec'] >= count(self::SPEC);
@@ -130,10 +154,20 @@ final class MigrationGate {
         try {
             $this->db->beginTransaction();
 
+            // commit 中はロック行を保持する（TTL切れで別セッションに staging を消されないように）
+            $lockSql = 'SELECT token FROM enc_migration_lock WHERE uid=?';
+            if ($this->db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') $lockSql .= ' FOR UPDATE';
+            $lockSt = $this->db->prepare($lockSql);
+            $lockSt->execute([$this->uid]);
+            if ((string)$lockSt->fetchColumn() !== $this->lockToken) {
+                return $this->abort('lock lost before commit', 'conflict');
+            }
+            $this->db->prepare('UPDATE enc_migration_lock SET taken_at=? WHERE uid=?')->execute([time(), $this->uid]);
+
             // (a) 本番側の旧形式セル数 = ステージング件数 でなければ（積み残し/増加）中止
             $live = 0;
             foreach (self::SPEC as [$tbl, , $col]) {
-                $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col));
+                $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col, $tbl));
                 $st->execute([$this->uid]);
                 $live += (int)$st->fetchColumn();
             }
@@ -189,20 +223,29 @@ final class MigrationGate {
 
             // (d) 旧形式セルが1つも残っていないこと
             foreach (self::SPEC as [$tbl, , $col]) {
-                $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col));
+                $st = $this->db->prepare("SELECT COUNT(*) FROM {$tbl} WHERE user_id=? AND " . self::cond($col, $tbl));
                 $st->execute([$this->uid]);
                 if ((int)$st->fetchColumn() !== 0) return $this->abort("legacy remains in {$tbl}", 'verify');
             }
 
             // (e) 旧データ破棄 + 形式フラグ（同一トランザクション）
             $this->db->prepare('DELETE FROM enc_migration_staging WHERE uid=?')->execute([$this->uid]);
-            $up = $this->db->prepare('UPDATE users SET enc_fmt=?, fmt_mac=? WHERE id=? AND enc_fmt=?');
-            $up->execute([Auth::FMT_CURRENT, Encryption::formatMac($this->newKey, $this->uid), $this->uid, Auth::FMT_LEGACY]);
-            if ($up->rowCount() !== 1) return $this->abort('users.enc_fmt update', 'conflict');
+            $up = $this->db->prepare('UPDATE users SET enc_fmt=?, fmt_mac=? WHERE id=? AND enc_fmt<>?');
+            $up->execute([Auth::FMT_CURRENT, Encryption::formatMac($this->newKey, $this->uid), $this->uid, Auth::FMT_CURRENT]);
+            if ($up->rowCount() !== 1) {
+                // 既に別経路で移行済みなら、鍵が一致することを確認して成功扱い（再試行の冪等性）
+                $chk = $this->db->prepare('SELECT enc_fmt, fmt_mac FROM users WHERE id=?');
+                $chk->execute([$this->uid]);
+                $urow = $chk->fetch();
+                if (!$urow || (int)$urow['enc_fmt'] !== Auth::FMT_CURRENT
+                    || !hash_equals(Encryption::formatMac($this->newKey, $this->uid), (string)$urow['fmt_mac'])) {
+                    return $this->abort('users.enc_fmt update', 'conflict');
+                }
+            }
 
             $this->db->commit();
         } catch (Throwable $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            DbTx::safeRollback($this->db);
             return $this->abort('commit exception ' . get_class($e) . ': ' . $e->getMessage(), 'system');
         }
 
@@ -226,7 +269,7 @@ final class MigrationGate {
 
     /** 失敗: 本番変更はロールバック済み。積み残しも破棄し、サーバログには詳細（セルの位置のみ・平文なし） */
     private function abort(string $detail, string $reason): array {
-        if ($this->db->inTransaction()) $this->db->rollBack();
+        DbTx::safeRollback($this->db);
         appLog('error', "migration aborted uid={$this->uid}: $detail");
         Audit::log('migration_failed', $this->uid, $reason);
         $this->clearStaging();
@@ -250,10 +293,17 @@ final class MigrationGate {
             $now = time();
             $this->db->prepare('DELETE FROM enc_migration_lock WHERE taken_at < ?')->execute([$now - self::LOCK_TTL]);
             $token = bin2hex(random_bytes(16));
-            $ins = $this->db->prepare('INSERT IGNORE INTO enc_migration_lock (uid, token, taken_at) VALUES (?,?,?)');
-            $ins->execute([$this->uid, $token, $now]);
-            if ($ins->rowCount() === 1) { $this->lockToken = $token; $_SESSION['mig_lock_token'] = $token; return true; }
-            return $this->holdLock(); // 自分が既に保持している場合
+            try {
+                $this->db->prepare('INSERT INTO enc_migration_lock (uid, token, taken_at) VALUES (?,?,?)')
+                    ->execute([$this->uid, $token, $now]);
+                $this->lockToken = $token;
+                $_SESSION['mig_lock_token'] = $token;
+                return true;
+            } catch (PDOException $e) {
+                // 既にロック行がある: 自分が保持している場合だけ続行
+                if ($this->holdLock()) return true;
+                return false;
+            }
         } catch (Throwable $e) {
             appLog('error', 'acquireLock: ' . get_class($e));
             return false;

@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS users (
     enc_fmt        TINYINT      NOT NULL DEFAULT 1,       -- 1=旧形式データ(要移行) / 3=新形式(v3)
     fmt_mac        CHAR(64)     NULL,                     -- 形式ステータスのMAC（ダウングレード改ざん検知）
     pwd_changed_at BIGINT       NOT NULL DEFAULT 0,       -- パスワード変更時刻(UNIX)。これより前のセッションは無効
+    auth_epoch     CHAR(32)     NOT NULL DEFAULT '',      -- 認証世代トークン。パスワード変更で更新（同一秒の競合も検知）
     created_at     DATETIME DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uk_username (username)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -76,6 +77,7 @@ CREATE TABLE IF NOT EXISTS user_2fa (
     secret_enc       TEXT NOT NULL,
     enabled          TINYINT(1) NOT NULL DEFAULT 0,
     backup_codes_enc TEXT DEFAULT NULL,
+    last_otp_step    BIGINT NOT NULL DEFAULT 0,             -- 使用済みTOTP step（セッションをまたぐリプレイ防止）
     created_at       DATETIME DEFAULT CURRENT_TIMESTAMP,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
@@ -84,7 +86,7 @@ CREATE TABLE IF NOT EXISTS user_2fa (
 CREATE TABLE IF NOT EXISTS user_passkeys (
     id              INT AUTO_INCREMENT PRIMARY KEY,
     user_id         INT NOT NULL,
-    credential_id   VARCHAR(512) NOT NULL UNIQUE,
+    credential_id   VARCHAR(1364) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE, -- base64url(1023byte) まで。大文字小文字を区別
     public_key      TEXT NOT NULL,
     sign_count      BIGINT NOT NULL DEFAULT 0,
     device_name_enc TEXT DEFAULT NULL,
@@ -149,7 +151,7 @@ CREATE TABLE IF NOT EXISTS enc_migration_staging (
 -- セキュリティ監査ログ（秘密値・平文データは記録しない。FKなし = ユーザー削除後も証跡が残る）
 CREATE TABLE IF NOT EXISTS audit_log (
     id      BIGINT AUTO_INCREMENT PRIMARY KEY,
-    ts      TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ts      DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     user_id INT NULL,
     event   VARCHAR(40) NOT NULL,
     ip      VARCHAR(45) NOT NULL DEFAULT '',

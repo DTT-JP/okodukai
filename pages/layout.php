@@ -1,12 +1,16 @@
-<!DOCTYPE html>
 <?php
 if (!defined('APP_NAME')) { http_response_code(404); exit; }
+?>
+<!DOCTYPE html>
+<?php
 // チラつき防止：PHPでテーマを確定してhtmlタグに埋め込む
 $serverTheme = $_SESSION['theme'] ?? 'system';
 $htmlTheme   = ($serverTheme === 'system') ? 'dark' : $serverTheme;
 $reauthPasskeyIds = [];
+$reauthHasTotp    = false;
 if (!empty($_SESSION['user_id'])) {
   try { $reauthPasskeyIds = (new TwoFAModel())->getCredentialIds((int)$_SESSION['user_id']); } catch (Exception $e) {}
+  try { $__t = (new TwoFAModel())->getTOTP((int)$_SESSION['user_id']); $reauthHasTotp = (bool)($__t && $__t['enabled']); } catch (Exception $e) { $reauthHasTotp = true; } // 破損時もバックアップコードで回復できるよう入力口を残す
 }
 $reauthWaChallenge = Security::ensureChallenge('reauth');
 ?>
@@ -26,17 +30,17 @@ $reauthWaChallenge = Security::ensureChallenge('reauth');
 <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
 <?php $base = appBase(); ?>
 <script>
-const _kkCsrf = <?= jse($_SESSION['csrf_token'] ?? '') ?>;
 /* テーマ即時適用（チラつき防止）*/
 (function(){
   var ST = <?= jse($serverTheme) ?>;
-  var LS = localStorage.getItem('kakeibo_theme') || 'system';
+  var LS = 'system';
+  try { LS = localStorage.getItem('kakeibo_theme') || 'system'; } catch (e) {}
   var t  = (ST !== 'system') ? ST : LS;
   var r  = (t === 'system')
     ? (window.matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light')
     : t;
   document.documentElement.setAttribute('data-theme', r);
-  if (ST !== 'system') localStorage.setItem('kakeibo_theme', ST);
+  if (ST !== 'system') { try { localStorage.setItem('kakeibo_theme', ST); } catch (e) {} }
 })();
 </script>
 <style>
@@ -316,20 +320,26 @@ tr:hover td{background:rgba(255,255,255,.02);}
   <main class="main">
     <div class="content">
       <?php
-      // 2FA未設定警告バナー
-      $tfm2     = new TwoFAModel();
-      $totpNow  = $tfm2->getTOTP((int)$_SESSION['user_id']);
-      $has2fa   = $totpNow && $totpNow['enabled'];
-      if (!$has2fa && $page !== 'settings'):
+      // 2FA未設定警告バナー（2FAデータが壊れている場合は未設定扱いにせず、再設定を促す）
+      $tfm2      = new TwoFAModel();
+      $totpNow   = null;
+      $totpError = false;
+      try { $totpNow = $tfm2->getTOTP((int)$_SESSION['user_id']); } catch (Throwable $e) { $totpError = true; }
+      $has2fa    = $totpNow && $totpNow['enabled'];
+      if (($totpError || (!$has2fa && empty($reauthPasskeyIds))) && $page !== 'settings'):
       ?>
       <div style="background:rgba(251,146,60,.12);border:1px solid rgba(251,146,60,.4);border-radius:8px;
                   padding:.65rem 1rem;margin-bottom:.9rem;font-size:.82rem;display:flex;align-items:center;
                   justify-content:space-between;gap:.75rem;flex-wrap:wrap">
-        <span style="color:#fb923c">⚠️ <strong>2段階認証が設定されていません。</strong>
-          セキュリティのため認証アプリの設定を推奨します。</span>
+        <span style="color:#fb923c"><?php if ($totpError): ?>
+          ⚠️ <strong>2段階認証のデータを読み取れませんでした。</strong>設定画面から再設定してください。
+        <?php else: ?>
+          ⚠️ <strong>2段階認証が設定されていません。</strong>
+          セキュリティのため認証アプリの設定を推奨します。
+        <?php endif; ?></span>
         <a href="<?= h($base) ?>index.php?page=settings" class="btn btn-sm"
            style="background:rgba(251,146,60,.2);color:#fb923c;border:1px solid rgba(251,146,60,.4);flex-shrink:0">
-          今すぐ設定
+          設定を開く
         </a>
       </div>
       <?php endif; ?>
@@ -390,9 +400,11 @@ tr:hover td{background:rgba(255,255,255,.02);}
         <input type="hidden" name="export_period_from" id="reauth-period-from"       value="">
         <input type="hidden" name="export_period_to"   id="reauth-period-to"         value="">
         <div style="display:flex;flex-direction:column;gap:.55rem;margin-bottom:1rem">
+          <?php if ($reauthHasTotp): ?>
           <button type="button" class="btn btn-primary" onclick="reauthChoose('totp')">
             📱 TOTPコードで認証
           </button>
+          <?php endif; ?>
           <div id="reauth-passkey-btn-wrap">
             <button type="button" class="btn btn-secondary" style="width:100%" onclick="reauthChoose('passkey')">
               🔑 パスキーで認証
@@ -405,7 +417,7 @@ tr:hover td{background:rgba(255,255,255,.02);}
       </form>
     </div>
 
-    <!-- Step2a: TOTP入力（6桁のみ・バックアップコード不可） -->
+    <!-- Step2a: TOTP / バックアップコード入力 -->
     <div id="reauth-step2-totp" style="display:none">
       <form method="POST" id="reauth-totp-form">
         <input type="hidden" name="csrf_token"          value="<?= h($_SESSION['csrf_token'] ?? '') ?>">
@@ -416,13 +428,13 @@ tr:hover td{background:rgba(255,255,255,.02);}
         <input type="hidden" name="export_period_from"  id="reauth-totp-period-from"  value="">
         <input type="hidden" name="export_period_to"    id="reauth-totp-period-to"    value="">
         <div class="form-group">
-          <label>認証アプリの6桁コードを入力</label>
+          <label>認証コードを入力</label>
           <input type="text" name="code" required
-                 maxlength="6" minlength="6" placeholder="000000"
-                 inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}"
-                 style="font-family:'DM Mono',monospace;font-size:1.3rem;text-align:center;letter-spacing:.2em">
+                 maxlength="32" minlength="6" placeholder="6桁コード / バックアップコード"
+                 autocomplete="one-time-code"
+                 style="font-family:'DM Mono',monospace;font-size:1.1rem;text-align:center;letter-spacing:.15em">
           <div style="font-size:.73rem;color:var(--muted);margin-top:.35rem">
-            ※ バックアップコードはログイン時のみ使用できます
+            ※ TOTPコード（6桁）またはバックアップコードを入力できます
           </div>
         </div>
         <div class="modal-actions">
@@ -457,7 +469,7 @@ tr:hover td{background:rgba(255,255,255,.02);}
 
 <script>
 /* ===== PWA ===== */
-if('serviceWorker' in navigator) navigator.serviceWorker.register('<?= h($base) ?>sw.js').catch(()=>{});
+if('serviceWorker' in navigator) navigator.serviceWorker.register(<?= jse($base.'sw.js') ?>).catch(()=>{});
 
 /* ===== パスキーサポート動的チェック（Firefox Android対応） ===== */
 // Firefox Android は PublicKeyCredential があっても実際に動かない場合があるため
@@ -473,31 +485,6 @@ if('serviceWorker' in navigator) navigator.serviceWorker.register('<?= h($base) 
   // 使えない場合でも cross-platform（セキュリティキー等）は使えるので完全には隠さない
 })();
 
-/* ===== タブ閉じでセッション破棄 ===== */
-// sessionStorage はタブを閉じると消える。開いた時に残っていればセッション継続、なければログアウト
-(function(){
-  const KEY = 'kk_alive';
-  // ページ表示時: sessionStorageにフラグがなければサーバーセッションも無効
-  if (!sessionStorage.getItem(KEY)) {
-    // 既存セッションがあればログアウト
-    const hasSession = <?= jse(Auth::check()) ?>;
-    if (hasSession) {
-      // サーバーのセッションをクリアするためログアウトエンドポイントへ
-      // fetch で非同期送信（リダイレクトなし）してからページリロード
-      fetch('<?= h($base) ?>index.php', {
-        method:'POST',
-        credentials:'same-origin',
-        headers:{'Content-Type':'application/x-www-form-urlencoded'},
-        body:new URLSearchParams({ action:'logout', csrf_token:_kkCsrf })
-      })
-        .finally(()=>{ location.href = '<?= h($base) ?>index.php?page=login'; });
-      return;
-    }
-  }
-  // フラグをセット（タブが生きている間は維持）
-  sessionStorage.setItem(KEY, '1');
-})();
-
 /* ===== テーマ（設定ページの値を最優先） ===== */
 const THEME_KEY    = 'kakeibo_theme';
 const SERVER_THEME = <?= jse($serverTheme) ?>;
@@ -508,17 +495,18 @@ function getSystemTheme(){
 function resolveTheme(t){ return (t==='system') ? getSystemTheme() : t; }
 function applyTheme(t, save){
   document.documentElement.setAttribute('data-theme', resolveTheme(t));
-  if (save!==false) localStorage.setItem(THEME_KEY, t);
+  if (save!==false) { try { localStorage.setItem(THEME_KEY, t); } catch (e) {} }
 }
 // システムテーマ変更をリアルタイム監視
-window.matchMedia('(prefers-color-scheme:dark)').addEventListener('change', ()=>{
-  const cur = SERVER_THEME==='system' ? 'system' : (localStorage.getItem(THEME_KEY)||'system');
+const _mqDark = window.matchMedia('(prefers-color-scheme:dark)');
+if (_mqDark.addEventListener) _mqDark.addEventListener('change', ()=>{
+  let ls = 'system'; try { ls = localStorage.getItem(THEME_KEY) || 'system'; } catch (e) {}
+  const cur = SERVER_THEME==='system' ? 'system' : ls;
   if (cur==='system') document.documentElement.setAttribute('data-theme', getSystemTheme());
 });
 
 /* ===== 共通再認証モーダル ===== */
-let _reauthHasPasskey = false;
-const _reauthBase = '<?= h($base) ?>';
+const _reauthBase = <?= jse($base) ?>;
 const _waReauthChallenge = <?= jse($reauthWaChallenge) ?>;
 
 /**
@@ -526,7 +514,6 @@ const _waReauthChallenge = <?= jse($reauthWaChallenge) ?>;
  * exportParams: {wallet_id, period_from, period_to} - エクスポート用
  */
 function openReauthModal(purpose, extra, title, desc, hasPasskey, exportParams){
-  _reauthHasPasskey = !!hasPasskey;
   exportParams = exportParams || {};
   const base = _reauthBase;
 
@@ -606,11 +593,11 @@ async function execPasskeyReauth(){
   st.textContent = 'パスキーを確認中...'; st.style.color = 'var(--muted)';
   try {
     const ch   = _base64AnyToArrayBuffer(_waReauthChallenge);
-    const rpId = window.location.hostname;
+    const rpId = <?= jse(WebAuthn::rpId()) ?>;
     const publicKey = {
       challenge: ch,
       timeout: 120000,
-      userVerification: 'preferred',
+      userVerification: <?= jse(WebAuthn::requireUv() ? 'required' : 'preferred') ?>,
       rpId: rpId,
     };
     const ids = <?= jse(array_values($reauthPasskeyIds)) ?>;
@@ -753,20 +740,50 @@ function showDetail(data){
   `;
   document.getElementById('modal-detail').classList.add('open');
 }
-function escHtml(s){ const d=document.createElement('div'); d.textContent=String(s||''); return d.innerHTML; }
+function escHtml(s){ const d=document.createElement('div'); d.textContent=(s===null||s===undefined)?'':String(s); return d.innerHTML; }
+
+/* クリップボード（非対応環境では execCommand にフォールバック） */
+function kkCopyText(text, okMessage){
+  text = String(text);
+  const fallback = () => {
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text; ta.style.position = 'fixed'; ta.style.opacity = '0';
+      document.body.appendChild(ta); ta.select();
+      const ok = document.execCommand('copy'); ta.remove();
+      alert(ok ? (okMessage || 'コピーしました。') : 'コピーできませんでした。');
+    } catch (e) { alert('コピーできませんでした。'); }
+  };
+  if (navigator.clipboard?.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => alert(okMessage || 'コピーしました。'))
+      .catch(fallback);
+  } else {
+    fallback();
+  }
+}
 
 /* ===== カレンダーピッカー ===== */
 let _calTarget=null;
 function toDisp(s){ return s?s.replace(/-/g,'/'):''; }
-function toIso(s){  return s?s.replace(/\//g,'-'):''; }
+function toIso(s){
+  if(!s) return '';
+  const m = String(s).match(/^(\d{4})[\/-](\d{1,2})[\/-](\d{1,2})$/);
+  if (m) return `${m[1]}-${m[2].padStart(2,'0')}-${m[3].padStart(2,'0')}`;
+  return String(s).replace(/\//g,'-');
+}
+function localIsoDate(d){
+  d = d || new Date();
+  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+}
 function buildCal(displayEl, hiddenEl){
   const ex=document.getElementById('kk-cal');
   if(ex){ ex.remove(); if(_calTarget===displayEl){_calTarget=null;return;} }
   _calTarget=displayEl;
-  const raw=hiddenEl.value||new Date().toISOString().slice(0,10);
+  const raw=hiddenEl.value||localIsoDate();
   const [iy,im]=raw.split('-').map(Number);
   let vy=iy||new Date().getFullYear(), vm=(im||new Date().getMonth()+1)-1;
-  const todayStr=new Date().toISOString().slice(0,10), selStr=hiddenEl.value;
+  const todayStr=localIsoDate(), selStr=hiddenEl.value;
   function render(){
     const pop=document.createElement('div'); pop.id='kk-cal'; pop.className='cal-popover';
     const mn='1月,2月,3月,4月,5月,6月,7月,8月,9月,10月,11月,12月'.split(',');

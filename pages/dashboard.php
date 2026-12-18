@@ -21,7 +21,7 @@ $today      = date('Y-m-d');
 
 $isCurrentMonth = ($year === (int)date('Y') && $month === (int)date('n'));
 $totalAssets    = $wm->getTotalAssets($uid);
-$monthEnd = sprintf('%04d-%02d-%02d', $year, $month, cal_days_in_month(CAL_GREGORIAN, $month, $year));
+$monthEnd = sprintf('%04d-%02d-%02d', $year, $month, (int)date('t', strtotime(sprintf('%04d-%02d-01', $year, $month))));
 $monthEndAssets = calcAssetsAt($uid, $monthEnd);
 
 if ($view === 'yearly') {
@@ -40,7 +40,7 @@ if ($view === 'yearly') {
 }
 
 // 日別グラフ用ラベル（その月の日数）
-$daysInMonth = cal_days_in_month(CAL_GREGORIAN, $month, $year);
+$daysInMonth = (int)date('t', strtotime(sprintf('%04d-%02d-01', $year, $month)));
 $dailyLabels = array_map(fn($d) => "{$d}日", range(1, $daysInMonth));
 $dailyIncome  = array_values(array_map(fn($d) => $d['income'],  $dailySummary));
 $dailyExpense = array_values(array_map(fn($d) => $d['expense'], $dailySummary));
@@ -213,6 +213,12 @@ function applyPieColors(type, palette){
 applyPieColors('exp', EXP_PALETTE);
 applyPieColors('inc', INC_PALETTE);
 
+// 追加モーダル初期フィルタ（共通関数はレイアウト末尾で定義されるため DOMContentLoaded 後に実行）
+document.addEventListener('DOMContentLoaded', () => {
+  const addModal = document.getElementById('modal-quick-add');
+  if(addModal) filterCategories(addModal,'expense');
+});
+
 // 金額フォーマット（1円単位、コンマ区切り）
 function fmtYen(v){ return Number(v).toLocaleString('ja-JP')+'円'; }
 // 縦軸用（n万円など）
@@ -264,7 +270,7 @@ new Chart(document.getElementById('pieInc'),{
 
 // ===== 年間月別棒グラフ＋総資産折れ線 =====
 const monthly = <?= jse(array_values($monthly)) ?>;
-const yearlyAssets = <?= jse(array_values($yearlyAssets)) ?>; // null = データなし
+const yearlyAssets = <?= jse(array_values($yearlyAssets)) ?>;
 
 new Chart(document.getElementById('yearChart'),{
   type:'bar',
@@ -379,10 +385,6 @@ new Chart(document.getElementById('dailyChart'),{
   }
 });
 <?php endif; ?>
-
-// 追加モーダル初期フィルタ
-const addModal = document.getElementById('modal-quick-add');
-if(addModal) filterCategories(addModal,'expense');
 </script>
 
 <?php

@@ -13,10 +13,17 @@ $pageTitle='新規登録'; $base=appBase(); ?>
         <input type="text" name="username" required minlength="3" maxlength="50" autocomplete="username" value="<?= h($_POST['username']??'') ?>">
       </div>
       <div class="form-group">
-        <label>パスワード <span style="color:var(--muted);font-size:.75rem">（8文字以上）</span></label>
+        <label>パスワード <span style="color:var(--muted);font-size:.75rem">（8文字以上・1024バイトまで）</span></label>
         <div style="display:flex;gap:.45rem;align-items:center">
           <input type="password" id="register-password" name="password" required minlength="8" autocomplete="new-password">
           <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('register-password', this)">表示</button>
+        </div>
+      </div>
+      <div class="form-group">
+        <label>パスワード（確認）</label>
+        <div style="display:flex;gap:.45rem;align-items:center">
+          <input type="password" id="register-password-confirm" name="password_confirm" required minlength="8" autocomplete="new-password">
+          <button type="button" class="btn btn-secondary btn-sm" onclick="togglePw('register-password-confirm', this)">表示</button>
         </div>
       </div>
       <div style="background:rgba(110,231,183,.06);border:1px solid rgba(110,231,183,.2);border-radius:8px;padding:.65rem;font-size:.78rem;color:var(--muted);margin-bottom:.85rem">

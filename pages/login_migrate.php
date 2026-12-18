@@ -117,6 +117,7 @@ const REASONS = {
   decrypt:  '一部のデータを旧形式として読み取れませんでした。',
   verify:   '変換後の値が元の値と一致しなかったため、安全のため中止しました。',
   conflict: '移行中にデータが変更されたため中止しました。',
+  empty:    '必須データが空のセルがあります。管理者に連絡してください。',
   system:   'サーバ側の処理に失敗しました。',
 };
 function showFailed(reason){
@@ -137,6 +138,7 @@ async function run(){
     if (++busy > 40) { showFailed('system'); return; }   // 他デバイスが移行中 → 最大約20秒待つ
     await sleep(500);
   }
+  if (init.failed) { showFailed(init.reason); return; }
   if (!init.ok) { showFailed('system'); return; }
   migTotal = init.total; showDot('dot-count','done'); showDot('dot-conv', migTotal > 0 ? 'active' : 'done'); updateUi();
 

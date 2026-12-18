@@ -3,9 +3,10 @@ if (!defined('APP_NAME')) { http_response_code(404); exit; }
 $pageTitle  = 'ログイン';
 $base       = appBase();
 $step       = $_GET['step'] ?? 'login';
-$tf         = $_SESSION['login_tf'] ?? ['has_passkey'=>false,'passkey_ids'=>[]];
-$passkeyIds = array_values($tf['passkey_ids'] ?? []);
+$tf         = $_SESSION['login_tf'] ?? ['has_passkey'=>false,'has_totp'=>true,'passkey_ids'=>[]];
+$passkeyIds = is_array($tf['passkey_ids'] ?? null) ? array_values($tf['passkey_ids']) : [];
 $hasPasskey = (bool)($tf['has_passkey'] ?? false);
+$hasTotp    = (bool)($tf['has_totp'] ?? true);
 $isPending2fa = (str_starts_with($step, '2fa') && !empty($_SESSION['pending_2fa']));
 $login2faChallenge = ($isPending2fa && $hasPasskey) ? Security::ensureChallenge('login2fa') : null;
 ?>
@@ -29,11 +30,13 @@ $login2faChallenge = ($isPending2fa && $hasPasskey) ? Security::ensureChallenge(
   <?php $fl=getFlash(); if($fl): ?><div class="flash flash-<?= h($fl['type']) ?>"><?= h($fl['message']) ?></div><?php endif; ?>
 
   <div style="display:flex;flex-direction:column;gap:.6rem;margin-bottom:1rem">
+    <?php if ($hasTotp): ?>
     <!-- TOTP -->
     <button class="auth-method-btn" onclick="showStep('totp')">
       <span class="m-icon">📱</span>
       <div><span class="m-label">TOTPコード</span><span class="m-desc">認証アプリの6桁のコード</span></div>
     </button>
+    <?php endif; ?>
     <?php if ($hasPasskey): ?>
     <!-- パスキー -->
     <button class="auth-method-btn" onclick="showStep('passkey')">
@@ -41,11 +44,13 @@ $login2faChallenge = ($isPending2fa && $hasPasskey) ? Security::ensureChallenge(
       <div><span class="m-label">パスキー</span><span class="m-desc">生体認証・PIN（登録済みデバイス）</span></div>
     </button>
     <?php endif; ?>
+    <?php if ($hasTotp): ?>
     <!-- バックアップコード -->
     <button class="auth-method-btn" onclick="showStep('backup')">
       <span class="m-icon">🔒</span>
-      <div><span class="m-label">バックアップコード</span><span class="m-desc">緊急用コード（8文字）</span></div>
+      <div><span class="m-label">バックアップコード</span><span class="m-desc">緊急用コード</span></div>
     </button>
+    <?php endif; ?>
   </div>
   <p style="text-align:center;font-size:.78rem">
     <a href="<?= h($base) ?>index.php?page=login" style="color:var(--muted)">← ログインに戻る</a>
@@ -86,7 +91,7 @@ $login2faChallenge = ($isPending2fa && $hasPasskey) ? Security::ensureChallenge(
     <form method="POST" action="<?= h($base) ?>index.php?page=login&step=2fa_totp">
       <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
       <div class="form-group">
-        <input type="text" name="code" required maxlength="10" placeholder="例: AABBCCDD"
+        <input type="text" name="code" required maxlength="32" placeholder="例: AABBCCDD"
                style="font-family:'DM Mono',monospace;font-size:1.2rem;text-align:center;letter-spacing:.1em;padding:.65rem">
       </div>
       <div style="display:flex;gap:.5rem">
@@ -170,12 +175,12 @@ async function passkeyAuth2FA(){
   st.textContent = '認証中...'; st.style.color = 'var(--muted)';
   try {
     const ch   = _base64AnyToArrayBuffer(_login2faChallenge);
-    const rpId = window.location.hostname;
+    const rpId = <?= jse(WebAuthn::rpId()) ?>;
     const opts = {
       publicKey: {
         challenge: ch,
         timeout: 120000,
-        userVerification: 'preferred',
+        userVerification: <?= jse(WebAuthn::requireUv() ? 'required' : 'preferred') ?>,
         rpId: rpId,
       }
     };

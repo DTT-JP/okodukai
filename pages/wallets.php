@@ -7,16 +7,17 @@ $wm   = new WalletModel();
 $tfm2 = new TwoFAModel();
 
 $wallets    = $wm->getAll($uid);
-$balances   = $wm->getBalances($uid);
+$balances   = $wm->getBalances($uid, false);
 $balMap     = array_column($balances, 'balance', 'id');
-$totpInfo   = $tfm2->getTOTP($uid);
-$has2fa     = $totpInfo && $totpInfo['enabled'];
+$totpInfo   = null; $totpBroken = false;
+try { $totpInfo = $tfm2->getTOTP($uid); } catch (RuntimeException $e) { $totpBroken = true; }
+$has2fa     = ($totpInfo && $totpInfo['enabled']) || $totpBroken;
 $hasPasskey = $tfm2->hasPasskey($uid);
 
 // 削除確認ステップ（認証済みフラグ確認）
 $confirmDeleteId = (int)($_GET['confirm_delete'] ?? 0);
 $pendingDelete   = (int)($_SESSION['pending_wallet_delete'] ?? 0);
-$showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelete);
+$showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelete && Security::reauthValid('delete_wallet'));
 ?>
 <style>
 @media(max-width:600px){.wallet-grid{grid-template-columns:1fr!important;}}
@@ -51,7 +52,7 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
            placeholder="<?= h($dwName) ?>"
            style="max-width:220px;font-family:'DM Mono',monospace;letter-spacing:.05em">
     <button type="submit" class="btn btn-danger"
-            onclick="return confirm(<?= jse('本当に「'.$dwName.'」を削除しますか？') ?>)">削除実行</button>
+            onclick="return confirm(<?= h(jse('本当に「'.$dwName.'」を削除しますか？')) ?>)">削除実行</button>
   </form>
   <form method="POST" action="<?= h($base) ?>index.php">
     <input type="hidden" name="csrf_token" value="<?= h($_SESSION['csrf_token']) ?>">
@@ -95,7 +96,7 @@ $showDeleteConfirm = ($confirmDeleteId > 0 && $confirmDeleteId === $pendingDelet
       </form>
       <?php if ($has2fa || $hasPasskey): ?>
       <button class="btn btn-danger btn-sm"
-              onclick="openReauthModal('delete_wallet',<?= jse((string)$w['id']) ?>,<?= jse('🗑️ ウォレット削除の認証') ?>,<?= jse('「'.$w['name'].'」を削除するために認証してください。') ?>,<?= jse($hasPasskey) ?>)">
+              onclick="openReauthModal('delete_wallet',<?= h(jse((string)$w['id'])) ?>,<?= h(jse('🗑️ ウォレット削除の認証')) ?>,<?= h(jse('「'.$w['name'].'」を削除するために認証してください。')) ?>,<?= h(jse($hasPasskey)) ?>)">
         🗑️ 削除
       </button>
       <?php else: ?>

@@ -1,6 +1,15 @@
 # ルート .htaccess（Apache）— 設計情報・秘密に近いファイルを公開しない
 Options -Indexes
 
+# .git / .svn / .hg などの VCS ディレクトリは配下すべてを公開しない
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteRule (^|/)\.(git|svn|hg|bzr)(/|$) - [F,L,NC]
+</IfModule>
+<IfModule mod_alias.c>
+  RedirectMatch 404 "(?i)/\.(git|svn|hg|bzr)(/|$)"
+</IfModule>
+
 # SQL・ドキュメント・設定・移行用ファイル・ログ・dotfiles へのWebアクセスを拒否
 <FilesMatch "(?i)(\.(sql|md|example|log|bak|orig|swp)$|^\.|^LICENSE$|config\.local\.php$)">
   <IfModule mod_authz_core.c>

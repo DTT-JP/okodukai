@@ -31,32 +31,35 @@ class WalletModel {
                 }
                 $row['gift_number'] = $gift;
             }
+            $row['id']        = (int)$row['id'];
+            $row['is_active'] = (int)$row['is_active'];
             return $row;
         }, $stmt->fetchAll());
     }
 
     public function getActive(int $userId): array {
-        return array_values(array_filter($this->getAll($userId), fn($w) => $w['is_active']));
+        return array_values(array_filter($this->getAll($userId), fn($w) => (int)$w['is_active'] === 1));
     }
 
-    public function getBalances(int $userId): array {
+    public function getBalances(int $userId, bool $activeOnly = true): array {
         $key      = Encryption::getSessionKey();
         if ($key === null) {
             throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
         }
-        $wallets  = $this->getActive($userId);
+        $wallets  = $activeOnly ? $this->getActive($userId) : $this->getAll($userId);
         $stmt     = $this->db->prepare('SELECT id, wallet_id, category_id, t_date, type, amount_enc FROM transactions WHERE user_id = ?');
         $stmt->execute([$userId]);
         $balances = array_column($wallets, null, 'id');
         foreach ($balances as &$w) { $w['balance'] = 0; } unset($w);
         foreach ($stmt->fetchAll() as $t) {
-            if (!isset($balances[$t['wallet_id']])) continue;
+            $wid = (int)$t['wallet_id'];
+            if (!isset($balances[$wid])) continue;
             $plain = Encryption::decrypt($t['amount_enc'], $key, TransactionModel::aadFor($t, 'amount', $userId));
             if ($plain === null) {
                 throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
             }
             $a = (int)$plain;
-            $balances[$t['wallet_id']]['balance'] += $t['type'] === 'income' ? $a : -$a;
+            $balances[$wid]['balance'] += $t['type'] === 'income' ? $a : -$a;
         }
         return array_values($balances);
     }
@@ -67,10 +70,11 @@ class WalletModel {
 
     public function create(int $userId, string $type, string $name, ?string $giftNumber = null): bool {
         $key = Encryption::getSessionKey();
-        if ($key === null) return false;
+        if ($key === null || trim($name) === '') return false;
+        $tx = null;
         try {
             // AADに行IDをバインドするため、INSERT→lastInsertId→UPDATE の2段階で書き込む
-            $this->db->beginTransaction();
+            $tx = DbTx::begin($this->db);
             $this->db->prepare('INSERT INTO wallets (user_id, type, name_enc, gift_number_enc) VALUES (?, ?, ?, NULL)')
                 ->execute([$userId, $type, '']);
             $newId = (int)$this->db->lastInsertId();
@@ -80,10 +84,10 @@ class WalletModel {
                 : null;
             $this->db->prepare('UPDATE wallets SET name_enc=?, gift_number_enc=? WHERE id=? AND user_id=?')
                 ->execute([$nameEnc, $giftEnc, $newId, $userId]);
-            $this->db->commit();
+            DbTx::commit($this->db, $tx);
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($tx !== null) DbTx::rollback($this->db, $tx);
             appLog('error', 'WalletModel::create: '.$e->getMessage());
             return false;
         }
@@ -91,7 +95,7 @@ class WalletModel {
 
     public function update(int $id, int $userId, string $name, ?string $giftNumber = null): bool {
         $key = Encryption::getSessionKey();
-        if ($key === null) return false;
+        if ($key === null || trim($name) === '') return false;
         $st = $this->db->prepare('SELECT type FROM wallets WHERE id=? AND user_id=?');
         $st->execute([$id, $userId]);
         $type = $st->fetchColumn();
@@ -103,6 +107,12 @@ class WalletModel {
                 ? Encryption::encrypt($giftNumber, $key, Encryption::aad('wallets', $id, 'gift_number', $userId, (string)$type))
                 : null,
             $id, $userId]);
+        if ($stmt->rowCount() === 0) {
+            // 同値更新では 0 行になるため、行が消えていないかを確認する
+            $chk = $this->db->prepare('SELECT 1 FROM wallets WHERE id=? AND user_id=?');
+            $chk->execute([$id, $userId]);
+            return (bool)$chk->fetchColumn();
+        }
         return true;
     }
 
@@ -114,20 +124,32 @@ class WalletModel {
 
     /** ウォレット削除（紐づく取引もすべて削除） */
     public function delete(int $id, int $userId): bool {
+        $tx = null;
         try {
-            $this->db->beginTransaction();
+            $tx = DbTx::begin($this->db);
+            $check = $this->db->prepare('SELECT 1 FROM wallets WHERE id=? AND user_id=?');
+            $check->execute([$id, $userId]);
+            if (!$check->fetchColumn()) {
+                DbTx::rollback($this->db, $tx);
+                return false;
+            }
             $this->db->prepare('DELETE FROM transactions WHERE wallet_id=? AND user_id=?')->execute([$id, $userId]);
-            $this->db->prepare('DELETE FROM wallets WHERE id=? AND user_id=?')->execute([$id, $userId]);
-            $this->db->commit();
+            $del = $this->db->prepare('DELETE FROM wallets WHERE id=? AND user_id=?');
+            $del->execute([$id, $userId]);
+            if ($del->rowCount() !== 1) {
+                DbTx::rollback($this->db, $tx);
+                return false;
+            }
+            DbTx::commit($this->db, $tx);
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($tx !== null) DbTx::rollback($this->db, $tx);
             return false;
         }
     }
 
     public function findById(int $id, int $userId): ?array {
-        foreach ($this->getAll($userId) as $w) { if ($w['id'] === $id) return $w; }
+        foreach ($this->getAll($userId) as $w) { if ((int)$w['id'] === $id) return $w; }
         return null;
     }
 }
@@ -162,18 +184,19 @@ class CategoryModel {
 
     public function create(int $userId, string $name, string $type): bool {
         $key = Encryption::getSessionKey();
-        if ($key === null) return false;
+        if ($key === null || trim($name) === '') return false;
+        $tx = null;
         try {
-            $this->db->beginTransaction();
+            $tx = DbTx::begin($this->db);
             $this->db->prepare('INSERT INTO categories (user_id, name_enc, type) VALUES (?, ?, ?)')
                 ->execute([$userId, '', $type]);
             $newId = (int)$this->db->lastInsertId();
             $this->db->prepare('UPDATE categories SET name_enc=? WHERE id=? AND user_id=?')
                 ->execute([Encryption::encrypt($name, $key, Encryption::aad('categories', $newId, 'name', $userId, $type)), $newId, $userId]);
-            $this->db->commit();
+            DbTx::commit($this->db, $tx);
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($tx !== null) DbTx::rollback($this->db, $tx);
             appLog('error', 'CategoryModel::create: '.$e->getMessage());
             return false;
         }
@@ -181,10 +204,28 @@ class CategoryModel {
 
     public function update(int $id, int $userId, string $name, string $type): bool {
         $key = Encryption::getSessionKey();
-        if ($key === null) return false;
-        return $this->db->prepare(
+        if ($key === null || trim($name) === '') return false;
+        $own = $this->db->prepare('SELECT type FROM categories WHERE id=? AND user_id=?');
+        $own->execute([$id, $userId]);
+        $currentType = $own->fetchColumn();
+        if ($currentType === false) return false;
+        // 取引で使用中のカテゴリの種別変更は、取引側との不整合になるため禁止する
+        if ((string)$currentType !== $type) {
+            $used = $this->db->prepare('SELECT 1 FROM transactions WHERE category_id=? AND user_id=? LIMIT 1');
+            $used->execute([$id, $userId]);
+            if ($used->fetchColumn()) return false;
+        }
+        $stmt = $this->db->prepare(
             'UPDATE categories SET name_enc=?, type=? WHERE id=? AND user_id=?'
-        )->execute([Encryption::encrypt($name, $key, Encryption::aad('categories', $id, 'name', $userId, $type)), $type, $id, $userId]);
+        );
+        $stmt->execute([Encryption::encrypt($name, $key, Encryption::aad('categories', $id, 'name', $userId, $type)), $type, $id, $userId]);
+        if ($stmt->rowCount() === 0) {
+            // 同値更新では 0 行になるため、行が消えていないかを確認する
+            $chk = $this->db->prepare('SELECT 1 FROM categories WHERE id=? AND user_id=?');
+            $chk->execute([$id, $userId]);
+            return (bool)$chk->fetchColumn();
+        }
+        return true;
     }
 
     public function delete(int $id, int $userId): bool {
@@ -354,15 +395,15 @@ class TransactionModel {
         if ($key === null) {
             throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
         }
-        $stmt = $this->db->prepare('SELECT id, MONTH(t_date) AS month, t_date, wallet_id, category_id, type, amount_enc FROM transactions WHERE user_id=? AND YEAR(t_date)=?');
-        $stmt->execute([$userId, $year]);
+        $stmt = $this->db->prepare('SELECT id, t_date, wallet_id, category_id, type, amount_enc FROM transactions WHERE user_id=? AND t_date BETWEEN ? AND ?');
+        $stmt->execute([$userId, sprintf('%04d-01-01', $year), sprintf('%04d-12-31', $year)]);
         $monthly = array_fill(1, 12, ['income'=>0,'expense'=>0]);
         foreach ($stmt->fetchAll() as $r) {
             $plain = Encryption::decrypt($r['amount_enc'], $key, TransactionModel::aadFor($r, 'amount', $userId));
             if ($plain === null) {
                 throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
             }
-            $m = (int)$r['month']; $a = (int)$plain;
+            $m = (int)substr((string)$r['t_date'], 5, 2); $a = (int)$plain;
             if ($r['type']==='income') $monthly[$m]['income'] += $a; else $monthly[$m]['expense'] += $a;
         }
         return $monthly;
@@ -374,16 +415,17 @@ class TransactionModel {
         if ($key === null) {
             throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
         }
-        // その年の全取引（年末までの累積）を取得
+        $yearStart = sprintf('%04d-01-01', $year);
+        // その年までの全取引（年末までの累積）を取得
         $stmt = $this->db->prepare(
-            'SELECT id, MONTH(t_date) AS month, DAY(t_date) AS day, t_date, wallet_id, category_id, type, amount_enc
+            'SELECT id, t_date, wallet_id, category_id, type, amount_enc
              FROM transactions WHERE user_id=? AND t_date <= ?'.TransactionModel::ACTIVE_WALLET_SQL.' ORDER BY t_date ASC, id ASC'
         ); // 総資産(WalletModel::getTotalAssets)と同じく、非アクティブウォレットは集計から除外する
         $stmt->execute([$userId, sprintf('%04d-12-31', $year), $userId]);
 
-        // 累積残高を月ごとに集計
-        $running = 0;
-        $byMonth = array_fill(1, 12, null); // null = データなし
+        // 累積残高を月ごとに集計（年より前の取引は基準値としてのみ加算する）
+        $running  = 0;
+        $baseline = 0;
         $txByMonth = array_fill(1, 12, null);
 
         foreach ($stmt->fetchAll() as $r) {
@@ -391,15 +433,15 @@ class TransactionModel {
             if ($plain === null) {
                 throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
             }
-            $m = (int)$r['month'];
             $a = (int)$plain;
             $running += ($r['type'] === 'income') ? $a : -$a;
-            $txByMonth[$m] = $running;
+            if ($r['t_date'] < $yearStart) { $baseline = $running; continue; }
+            $txByMonth[(int)substr((string)$r['t_date'], 5, 2)] = $running;
         }
 
-        // 各月末時点の資産 = その月までの最後の値
-        // 取引のあった月だけ値を更新（残高ちょうど0円の月も正しく0として扱う）
-        $lastVal = null;
+        // 各月末時点の資産 = その月までの最後の値（取引の無い月は直前の値を繰り越す）
+        $byMonth = [];
+        $lastVal = $baseline;
         for ($m = 1; $m <= 12; $m++) {
             if ($txByMonth[$m] !== null) $lastVal = $txByMonth[$m];
             $byMonth[$m] = $lastVal;
@@ -418,7 +460,7 @@ class TransactionModel {
         $daysInMonth = (int)date('t', strtotime($from));
 
         $stmt = $this->db->prepare(
-            'SELECT id, DAY(t_date) AS day, t_date, wallet_id, category_id, type, amount_enc
+            'SELECT id, t_date, wallet_id, category_id, type, amount_enc
              FROM transactions WHERE user_id=? AND t_date BETWEEN ? AND ?'
         );
         $stmt->execute([$userId, $from, $to]);
@@ -429,7 +471,7 @@ class TransactionModel {
             if ($plain === null) {
                 throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
             }
-            $d = (int)$r['day']; $a = (int)$plain;
+            $d = (int)substr((string)$r['t_date'], 8, 2); $a = (int)$plain;
             if ($r['type']==='income') $daily[$d]['income'] += $a; else $daily[$d]['expense'] += $a;
         }
         return $daily;
@@ -462,7 +504,7 @@ class TransactionModel {
 
         // 月内の日別変化
         $stmtMonth = $this->db->prepare(
-            'SELECT id, DAY(t_date) AS day, t_date, wallet_id, category_id, type, amount_enc
+            'SELECT id, t_date, wallet_id, category_id, type, amount_enc
              FROM transactions WHERE user_id=? AND t_date BETWEEN ? AND ?'.TransactionModel::ACTIVE_WALLET_SQL.' ORDER BY t_date ASC'
         );
         $stmtMonth->execute([$userId, $from, $to, $userId]);
@@ -473,7 +515,7 @@ class TransactionModel {
             if ($plain === null) {
                 throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
             }
-            $d = (int)$r['day']; $a = (int)$plain;
+            $d = (int)substr((string)$r['t_date'], 8, 2); $a = (int)$plain;
             $dailyDelta[$d] += ($r['type'] === 'income') ? $a : -$a;
         }
 
@@ -492,10 +534,11 @@ class TransactionModel {
         return (bool)$stmt->fetchColumn();
     }
 
-    private function categoryBelongsToUser(int $categoryId, int $userId): bool {
-        $stmt = $this->db->prepare('SELECT id FROM categories WHERE id=? AND user_id=?');
+    private function categoryTypeForUser(int $categoryId, int $userId): ?string {
+        $stmt = $this->db->prepare('SELECT type FROM categories WHERE id=? AND user_id=?');
         $stmt->execute([$categoryId, $userId]);
-        return (bool)$stmt->fetchColumn();
+        $t = $stmt->fetchColumn();
+        return is_string($t) ? $t : null;
     }
 
     private function isValidDate(string $date): bool {
@@ -506,7 +549,8 @@ class TransactionModel {
 
     private function validateInput(int $userId, int $walletId, int $categoryId, int $amount, string $date, string $type): bool {
         if (!$this->walletBelongsToUser($walletId, $userId)) return false;
-        if (!$this->categoryBelongsToUser($categoryId, $userId)) return false;
+        $catType = $this->categoryTypeForUser($categoryId, $userId);
+        if ($catType === null || $catType !== $type) return false; // 取引種別とカテゴリ種別を一致させる
         if (!in_array($type, ['income', 'expense'], true)) return false;
         if (!$this->isValidDate($date)) return false;
         if ($amount < 1 || $amount > 999999999) return false;
@@ -517,9 +561,10 @@ class TransactionModel {
         if (!$this->validateInput($userId, $walletId, $categoryId, $amount, $date, $type)) return false;
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        $tx = null;
         try {
             // AADに行IDをバインドするため、INSERT→lastInsertId→UPDATE の2段階で書き込む
-            $this->db->beginTransaction();
+            $tx = DbTx::begin($this->db);
             $this->db->prepare('INSERT INTO transactions (user_id,wallet_id,category_id,amount_enc,description_enc,notes_enc,t_date,type) VALUES (?,?,?,?,?,?,?,?)')
                 ->execute([$userId,$walletId,$categoryId,'','',null,$date,$type]);
             $newId = (int)$this->db->lastInsertId();
@@ -531,10 +576,10 @@ class TransactionModel {
                 : null;
             $this->db->prepare('UPDATE transactions SET amount_enc=?, description_enc=?, notes_enc=? WHERE id=? AND user_id=?')
                 ->execute([$amountEnc, $descEnc, $notesEnc, $newId, $userId]);
-            $this->db->commit();
+            DbTx::commit($this->db, $tx);
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($tx !== null) DbTx::rollback($this->db, $tx);
             appLog('error', 'TransactionModel::create: '.$e->getMessage());
             return false;
         }
@@ -544,19 +589,36 @@ class TransactionModel {
         if (!$this->validateInput($userId, $walletId, $categoryId, $amount, $date, $type)) return false;
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        $own = $this->db->prepare('SELECT 1 FROM transactions WHERE id=? AND user_id=?');
+        $own->execute([$id, $userId]);
+        if (!$own->fetchColumn()) return false;
         $bind = Encryption::bindFor('transactions', ['type'=>$type,'t_date'=>$date,'wallet_id'=>$walletId,'category_id'=>$categoryId]);
         $stmt = $this->db->prepare(
             'UPDATE transactions SET wallet_id=?,category_id=?,amount_enc=?,description_enc=?,notes_enc=?,t_date=?,type=? WHERE id=? AND user_id=?');
-        $stmt->execute([$walletId,$categoryId,
-            Encryption::encrypt((string)$amount,$key,Encryption::aad('transactions',$id,'amount',$userId,$bind)),
-            Encryption::encrypt($description,$key,Encryption::aad('transactions',$id,'description',$userId,$bind)),
-            $notes!=='' ? Encryption::encrypt($notes,$key,Encryption::aad('transactions',$id,'notes',$userId,$bind)) : null,
-            $date,$type,$id,$userId]);
+        try {
+            $stmt->execute([$walletId,$categoryId,
+                Encryption::encrypt((string)$amount,$key,Encryption::aad('transactions',$id,'amount',$userId,$bind)),
+                Encryption::encrypt($description,$key,Encryption::aad('transactions',$id,'description',$userId,$bind)),
+                $notes!=='' ? Encryption::encrypt($notes,$key,Encryption::aad('transactions',$id,'notes',$userId,$bind)) : null,
+                $date,$type,$id,$userId]);
+        } catch (PDOException $e) {
+            // ウォレット/カテゴリが同時に削除された場合の FK 違反は失敗として扱う
+            if ((string)$e->getCode() === '23000') return false;
+            throw $e;
+        }
+        if ($stmt->rowCount() === 0) {
+            // 取引行自体が同時に削除された場合は失敗として扱う
+            $chk = $this->db->prepare('SELECT 1 FROM transactions WHERE id=? AND user_id=?');
+            $chk->execute([$id, $userId]);
+            return (bool)$chk->fetchColumn();
+        }
         return true;
     }
 
     public function delete(int $id, int $userId): bool {
-        return $this->db->prepare('DELETE FROM transactions WHERE id=? AND user_id=?')->execute([$id,$userId]);
+        $stmt = $this->db->prepare('DELETE FROM transactions WHERE id=? AND user_id=?');
+        $stmt->execute([$id,$userId]);
+        return $stmt->rowCount() > 0;
     }
 
     public function findById(int $id, int $userId): ?array {
@@ -581,66 +643,137 @@ class DataModel {
     private function normalizeImportDate(string $date): ?string {
         $date = str_replace('/', '-', trim($date));
         if ($date === '') return null;
-        $dt = DateTime::createFromFormat('Y-m-d', $date);
+        try {
+            $dt = DateTime::createFromFormat('Y-m-d', $date);
+        } catch (Throwable $e) {
+            return null;
+        }
         if (!$dt || $dt->format('Y-m-d') !== $date) return null;
         return $date;
     }
 
     public function exportAll(int $userId): array {
-        return [
-            'wallets'      => (new WalletModel())->getAll($userId),
-            'categories'   => (new CategoryModel())->getAll($userId),
-            'transactions' => (new TransactionModel())->getAll($userId),
-        ];
+        // 3テーブルを同一スナップショットで読む（同時更新中でも矛盾したバックアップにしない）
+        $own = !$this->db->inTransaction();
+        if ($own && $this->db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') {
+            $this->db->exec('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        }
+        if ($own) $this->db->beginTransaction();
+        try {
+            $data = [
+                'wallets'      => (new WalletModel())->getAll($userId),
+                'categories'   => (new CategoryModel())->getAll($userId),
+                'transactions' => (new TransactionModel())->getAll($userId),
+            ];
+            if ($own) $this->db->commit();
+            return $data;
+        } catch (Throwable $e) {
+            if ($own) DbTx::safeRollback($this->db);
+            throw $e;
+        }
     }
 
     public function importTransactions(int $userId, array $rows): array {
         $wm = new WalletModel(); $cm = new CategoryModel(); $tm = new TransactionModel();
         $wallets    = $wm->getAll($userId); $categories = $cm->getAll($userId);
-        $wMap = array_column($wallets,'id','name'); $cMap = array_column($categories,'id','name');
+        // 同名ウォレットは曖昧なので取り込まない（カテゴリは名前|種別で区別する）
+        $buildWMap = static function (array $ws): array {
+            $m = []; $dup = [];
+            foreach ($ws as $w) {
+                $n = $w['name'];
+                if (isset($m[$n])) $dup[$n] = true; else $m[$n] = (int)$w['id'];
+            }
+            return [$m, $dup];
+        };
+        [$wMap, $wDup] = $buildWMap($wallets);
+        // 同名でも収入/支出は別カテゴリとして扱う。同名・同種別が複数ある場合は曖昧なので取り込まない
+        $buildCMap = static function (array $cats): array {
+            $m = []; $dup = [];
+            foreach ($cats as $cc) {
+                $k = $cc['name'] . '|' . $cc['type'];
+                if (isset($m[$k])) $dup[$k] = true; else $m[$k] = (int)$cc['id'];
+            }
+            return [$m, $dup];
+        };
+        [$cMap, $cDup] = $buildCMap($categories);
+        // エクスポート時の数式インジェクション対策（先頭 '）を往復で戻す
+        $unsanitize = static function (string $v): string {
+            return preg_match("/^'+\\s*[=+\\-@]/", $v) === 1 ? substr($v, 1) : $v;
+        };
         $ok = 0; $err = 0; $newW = 0; $newC = 0;
         if (count($rows) > self::MAX_IMPORT_ROWS) throw new RuntimeException('行数が上限を超えています。');
-        foreach ($rows as $r) {
-            $date   = $this->normalizeImportDate($r['date'] ?? $r['t_date'] ?? '');
-            $type   = trim($r['type'] ?? '');
-            $amountRaw = str_replace([',','¥',' '], '', (string)($r['amount'] ?? '0'));
-            $amountValid = preg_match('/^\d{1,9}$/', $amountRaw) === 1 && (int)$amountRaw >= 1;
-            $amount = $amountValid ? (int)$amountRaw : 0;
-            $desc   = trim($r['description'] ?? $r['内容'] ?? '');
-            $notes  = trim($r['notes'] ?? $r['メモ'] ?? '');
-            $wName  = trim($r['wallet'] ?? $r['ウォレット'] ?? '');
-            $cName  = trim($r['category'] ?? $r['カテゴリ'] ?? '');
-            if ($type==='収入') $type='income'; elseif ($type==='支出') $type='expense';
-            if ($wName === '' || $cName === '') { $err++; continue; }
-            if (!in_array($type,['income','expense'],true)||!$amountValid||!$date){$err++;continue;}
-            if (!isset($wMap[$wName])) {
-                if (++$newW > self::MAX_IMPORT_NEW_WALLETS) { $err++; continue; }
-                $wm->create($userId,'cash',$wName);
-                $wallets=$wm->getAll($userId); $wMap=array_column($wallets,'id','name');
+        // 途中失敗で部分取り込み（再実行時の重複）が起きないよう、インポート全体を1トランザクションにする
+        $own = !$this->db->inTransaction();
+        if ($own && !$this->db->beginTransaction()) throw new RuntimeException('インポートを開始できませんでした。');
+        try {
+            foreach ($rows as $r) {
+                // 不正な文字コード・非スカラー値の行は取り込まない（DBエラーや500を防ぐ）
+                $bad = false;
+                foreach ($r as $v) {
+                    if (!is_scalar($v) || !mb_check_encoding((string)$v, 'UTF-8')) { $bad = true; break; }
+                }
+                if ($bad) { $err++; continue; }
+                $dateRaw = trim((string)($r['date'] ?? ''));
+                if ($dateRaw === '') $dateRaw = trim((string)($r['t_date'] ?? ''));
+                if ($dateRaw === '') $dateRaw = trim((string)($r['日付'] ?? ''));
+                $date   = $this->normalizeImportDate($dateRaw);
+                $type   = trim((string)($r['type'] ?? $r['種別'] ?? ''));
+                $amountRaw = preg_replace('/[,\s¥￥]/u', '', (string)($r['amount'] ?? $r['金額'] ?? '0'));
+                $amountValid = preg_match('/^\d{1,9}$/', $amountRaw) === 1 && (int)$amountRaw >= 1;
+                $amount = $amountValid ? (int)$amountRaw : 0;
+                $desc   = mb_substr(trim($unsanitize((string)($r['description'] ?? $r['内容'] ?? ''))), 0, 1000);
+                $notes  = mb_substr(trim($unsanitize((string)($r['notes'] ?? $r['メモ'] ?? ''))), 0, 2000);
+                $wName  = mb_substr(trim($unsanitize((string)($r['wallet'] ?? $r['ウォレット'] ?? ''))), 0, 100);
+                $cName  = mb_substr(trim($unsanitize((string)($r['category'] ?? $r['カテゴリ'] ?? ''))), 0, 50);
+                if ($type==='収入') $type='income'; elseif ($type==='支出') $type='expense';
+                if ($wName === '' || $cName === '') { $err++; continue; }
+                if (!in_array($type,['income','expense'],true)||!$amountValid||!$date){$err++;continue;}
+                if (isset($wDup[$wName])) { $err++; continue; } // 同名ウォレットは特定できない
+                if (!isset($wMap[$wName])) {
+                    if (++$newW > self::MAX_IMPORT_NEW_WALLETS) { $err++; continue; }
+                    if (!$wm->create($userId,'cash',$wName)) { $err++; continue; }
+                    $wallets=$wm->getAll($userId); [$wMap,$wDup]=$buildWMap($wallets);
+                    if (isset($wDup[$wName]) || !isset($wMap[$wName])) { $err++; continue; }
+                }
+                $cKey = $cName . '|' . $type;
+                if (isset($cDup[$cKey])) { $err++; continue; } // 同名・同種別カテゴリは特定できない
+                if (!isset($cMap[$cKey])) {
+                    if (++$newC > self::MAX_IMPORT_NEW_CATS) { $err++; continue; }
+                    if (!$cm->create($userId,$cName,$type)) { $err++; continue; }
+                    $categories=$cm->getAll($userId); [$cMap,$cDup]=$buildCMap($categories);
+                    if (isset($cDup[$cKey]) || !isset($cMap[$cKey])) { $err++; continue; }
+                }
+                if ($tm->create($userId,$wMap[$wName],$cMap[$cKey],$amount,$desc,$notes,$date,$type)) $ok++; else $err++;
             }
-            if (!isset($cMap[$cName])) {
-                if (++$newC > self::MAX_IMPORT_NEW_CATS) { $err++; continue; }
-                $cm->create($userId,$cName,$type);
-                $categories=$cm->getAll($userId); $cMap=array_column($categories,'id','name');
+            if ($own) $this->db->commit();
+        } catch (Throwable $e) {
+            if ($own) {
+                try {
+                    DbTx::safeRollback($this->db);
+                } catch (Throwable $e2) {
+                    appLog('error', 'import rollback failed: ' . get_class($e2));
+                }
             }
-            if ($tm->create($userId,$wMap[$wName],$cMap[$cName],$amount,$desc,$notes,$date,$type)) $ok++; else $err++;
+            throw $e;
         }
         return ['ok'=>$ok,'err'=>$err];
     }
 
     public function deleteAllData(int $userId): void {
+        $own = !$this->db->inTransaction();
         try {
-            $this->db->beginTransaction();
+            if ($own) $this->db->beginTransaction();
             // 「全データ削除」は家計簿データ（取引・ウォレット・カテゴリ）のみ。2FA・パスキー・信頼デバイス・設定は削除しない
             foreach (['transactions','wallets','categories'] as $tbl) {
                 $this->db->prepare("DELETE FROM $tbl WHERE user_id=?")->execute([$userId]);
             }
-            $this->db->commit();
+            // 中断した移行の一時データ（暗号文）も残さない
+            $this->db->prepare('DELETE FROM enc_migration_staging WHERE uid=?')->execute([$userId]);
+            $this->db->prepare('DELETE FROM enc_migration_lock WHERE uid=?')->execute([$userId]);
+            if ($own) $this->db->commit();
             Audit::log('delete_all_data', $userId);
-        } catch (Exception $e) {
-            if ($this->db->inTransaction()) {
-                $this->db->rollBack();
-            }
+        } catch (Throwable $e) {
+            if ($own) DbTx::safeRollback($this->db);
             throw $e;
         }
     }
@@ -700,7 +833,7 @@ class TwoFAModel {
                 ->execute([$enc, $rid, $userId]);
             if ($own) $this->db->commit();
         } catch (Throwable $e) {
-            if ($own && $this->db->inTransaction()) $this->db->rollBack();
+            if ($own) DbTx::safeRollback($this->db);
             throw $e;
         }
     }
@@ -716,13 +849,52 @@ class TwoFAModel {
         }
         $codes  = TOTP::generateBackupCodes(10);
         $hashed = array_map(fn($c) => password_hash($c, PASSWORD_ARGON2ID), $codes);
-        $rid = $this->find2faRowId($userId);
-        if ($rid === null) {
-            throw new RuntimeException('2FA設定が存在しません。');
+        $own = !$this->db->inTransaction();
+        if ($own) $this->db->beginTransaction();
+        try {
+            $rid = $this->find2faRowId($userId);
+            if ($rid === null) {
+                throw new RuntimeException('2FA設定が存在しません。');
+            }
+            $enc = Encryption::encrypt(json_encode($hashed), $key, Encryption::aad('user_2fa', $rid, 'backup_codes', $userId));
+            $this->db->prepare('UPDATE user_2fa SET enabled=1, backup_codes_enc=? WHERE user_id=?')->execute([$enc, $userId]);
+            // 2FA の秘密を（再）設定したら、以前の2FAを免除していた信頼済みデバイスは失効させる
+            $this->db->prepare('DELETE FROM user_trusted_devices WHERE user_id=?')->execute([$userId]);
+            Auth::resetOtpStep($userId); // 新しい秘密では使用済み step を引き継がない
+            if ($own) $this->db->commit();
+        } catch (Throwable $e) {
+            if ($own) DbTx::safeRollback($this->db);
+            throw $e;
         }
-        $enc = Encryption::encrypt(json_encode($hashed), $key, Encryption::aad('user_2fa', $rid, 'backup_codes', $userId));
-        $this->db->prepare('UPDATE user_2fa SET enabled=1, backup_codes_enc=? WHERE user_id=?')->execute([$enc, $userId]);
+        Auth::clearTrustedDeviceCookie();
         Audit::log('totp_enabled', $userId);
+        return $codes;
+    }
+
+    /**
+     * バックアップコードだけを再生成する（TOTP秘密は変更しない）。
+     * @return array 平文バックアップコード（この1回のみ表示用）
+     */
+    public function regenerateBackupCodes(int $userId): array {
+        $key = Encryption::getSessionKey();
+        if ($key === null) throw new RuntimeException('暗号化キーが取得できません。');
+        $codes  = TOTP::generateBackupCodes(10);
+        $hashed = array_map(fn($c) => password_hash($c, PASSWORD_ARGON2ID), $codes);
+        $own = !$this->db->inTransaction();
+        if ($own) $this->db->beginTransaction();
+        try {
+            $rid = $this->find2faRowId($userId);
+            if ($rid === null) throw new RuntimeException('2FA設定が存在しません。');
+            $enc = Encryption::encrypt(json_encode($hashed), $key, Encryption::aad('user_2fa', $rid, 'backup_codes', $userId));
+            $st = $this->db->prepare('UPDATE user_2fa SET backup_codes_enc=? WHERE user_id=? AND enabled=1');
+            $st->execute([$enc, $userId]);
+            if ($st->rowCount() !== 1) throw new RuntimeException('2段階認証が有効ではありません。');
+            if ($own) $this->db->commit();
+        } catch (Throwable $e) {
+            if ($own) DbTx::safeRollback($this->db);
+            throw $e;
+        }
+        Audit::log('backup_codes_regenerated', $userId);
         return $codes;
     }
 
@@ -735,7 +907,7 @@ class TwoFAModel {
             $this->db->prepare('DELETE FROM user_trusted_devices WHERE user_id=?')->execute([$userId]);
             if ($own) $this->db->commit();
         } catch (Throwable $e) {
-            if ($own && $this->db->inTransaction()) $this->db->rollBack();
+            if ($own) DbTx::safeRollback($this->db);
             throw $e;
         }
         Auth::clearTrustedDeviceCookie();
@@ -751,8 +923,15 @@ class TwoFAModel {
         $stmt->execute([$userId]);
         $row  = $stmt->fetch();
         if (!$row) return null;
+        $row['id']      = (int)$row['id'];
+        $row['enabled'] = (int)$row['enabled'];
+        // 無効化済みの行は秘密を復号しない（壊れた秘密でも「2FAなし」として扱い、再設定・ログインを可能にする）
+        if ($row['enabled'] !== 1) {
+            $row['secret'] = '';
+            return $row;
+        }
         $plain = $this->readCell((string)$row['secret_enc'], (int)$row['id'], 'secret', $userId);
-        if ($plain === null) {
+        if ($plain === null || $plain === '') {
             throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
         }
         $row['secret'] = $plain;
@@ -763,31 +942,36 @@ class TwoFAModel {
     public function verifyBackupCode(int $userId, string $code): bool {
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        // 外側トランザクションがある場合はそれを壊さない（commit/rollback は所有権があるときだけ）
+        $own = !$this->db->inTransaction();
         try {
-            $this->db->beginTransaction();
-            $stmt = $this->db->prepare('SELECT id, backup_codes_enc FROM user_2fa WHERE user_id=? AND enabled=1 FOR UPDATE');
+            if ($own) $this->db->beginTransaction();
+            $sql = 'SELECT id, backup_codes_enc FROM user_2fa WHERE user_id=? AND enabled=1';
+            // 行ロックは MySQL/MariaDB のみ（テスト用の SQLite 等では構文が無い）
+            if ($this->db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') $sql .= ' FOR UPDATE';
+            $stmt = $this->db->prepare($sql);
             $stmt->execute([$userId]);
             $row = $stmt->fetch();
-            if (!$row || !$row['backup_codes_enc']) { $this->db->rollBack(); return false; }
+            if (!$row || !$row['backup_codes_enc']) { if ($own) DbTx::safeRollback($this->db); return false; }
             $dec = $this->readCell((string)$row['backup_codes_enc'], (int)$row['id'], 'backup_codes', $userId);
-            if ($dec === null) { $this->db->rollBack(); return false; }
+            if ($dec === null) { if ($own) DbTx::safeRollback($this->db); return false; }
             $hashed = json_decode($dec, true);
-            if (!is_array($hashed)) { $this->db->rollBack(); return false; }
-            $code = strtoupper(preg_replace('/[\s-]/', '', $code));
+            if (!is_array($hashed)) { if ($own) DbTx::safeRollback($this->db); return false; }
+            $code = strtoupper((string)preg_replace('/[\s-]/', '', $code));
             foreach ($hashed as $i => $h) {
                 if (is_string($h) && password_verify($code, $h)) {
                     unset($hashed[$i]);
                     $enc = Encryption::encrypt(json_encode(array_values($hashed)), $key, Encryption::aad('user_2fa', (int)$row['id'], 'backup_codes', $userId));
                     $this->db->prepare('UPDATE user_2fa SET backup_codes_enc=? WHERE user_id=?')->execute([$enc, $userId]);
-                    $this->db->commit();
+                    if ($own) $this->db->commit();
                     Audit::log('backup_code_used', $userId);
                     return true;
                 }
             }
-            $this->db->rollBack();
+            if ($own) DbTx::safeRollback($this->db);
             return false;
-        } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+        } catch (Throwable $e) {
+            if ($own) DbTx::safeRollback($this->db);
             return false;
         }
     }
@@ -801,20 +985,26 @@ class TwoFAModel {
         } catch (Exception $e) { return false; }
     }
 
-    public function setTrustedDeviceEnabled(int $userId, bool $val): void {
+    public function setTrustedDeviceEnabled(int $userId, bool $val): bool {
         try {
             $this->db->prepare(
                 'INSERT INTO user_settings (user_id,trusted_device_enabled) VALUES (?,?)
                  ON DUPLICATE KEY UPDATE trusted_device_enabled=?'
             )->execute([$userId,(int)$val,(int)$val]);
-        } catch (Exception $e) {}
+            return true;
+        } catch (Exception $e) { return false; }
     }
 
     public function savePasskey(int $userId, string $credId, string $pubKey, int $signCount, string $devName=''): bool {
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        // 保存形式を base64url（パディングなし）に正規化する（旧データは照合側で両形式を受け付ける）
+        $credId = rtrim(strtr(trim($credId), '+/', '-_'), '=');
+        if ($credId === '' || strlen($credId) > 1364) return false;
+        $signCount = max(0, $signCount);
+        $own = !$this->db->inTransaction();
         try {
-            $this->db->beginTransaction();
+            if ($own) $this->db->beginTransaction();
             $this->db->prepare(
                 'INSERT INTO user_passkeys (user_id,credential_id,public_key,sign_count,device_name_enc) VALUES (?,?,?,?,NULL)'
             )->execute([$userId,$credId,$pubKey,$signCount]);
@@ -823,10 +1013,10 @@ class TwoFAModel {
                 $this->db->prepare('UPDATE user_passkeys SET device_name_enc=? WHERE id=? AND user_id=?')
                     ->execute([Encryption::encrypt($devName, $key, Encryption::aad('user_passkeys', $newId, 'device_name', $userId)), $newId, $userId]);
             }
-            $this->db->commit();
+            if ($own) $this->db->commit();
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($own) DbTx::safeRollback($this->db);
             appLog('error', 'TwoFAModel::savePasskey: '.$e->getMessage());
             return false;
         }
@@ -839,14 +1029,9 @@ class TwoFAModel {
         return array_map(function($r) use ($key) {
             $r['device_name'] = '不明なデバイス';
             if (!empty($r['device_name_enc'])) {
-                if ($key === null) {
-                    throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
-                }
-                $plain = Encryption::decrypt($r['device_name_enc'], $key, Encryption::aad('user_passkeys', (int)$r['id'], 'device_name', (int)$r['user_id']));
-                if ($plain === null) {
-                    throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
-                }
-                $r['device_name'] = $plain;
+                // デバイス名は表示用。復号できなくても設定画面を壊さず、削除できるようにする
+                $plain = $key === null ? null : Encryption::decrypt($r['device_name_enc'], $key, Encryption::aad('user_passkeys', (int)$r['id'], 'device_name', (int)$r['user_id']));
+                $r['device_name'] = $plain ?? '（名称を復号できません）';
             }
             return $r;
         }, $stmt->fetchAll());
@@ -865,42 +1050,62 @@ class TwoFAModel {
     }
 
     public function deletePasskey(int $id, int $userId): bool {
-        return $this->db->prepare('DELETE FROM user_passkeys WHERE id=? AND user_id=?')->execute([$id,$userId]);
+        $stmt = $this->db->prepare('DELETE FROM user_passkeys WHERE id=? AND user_id=?');
+        $stmt->execute([$id,$userId]);
+        return $stmt->rowCount() > 0;
     }
 
-    public function findByCredentialId(string $credId): ?array {
-        $stmt = $this->db->prepare('SELECT * FROM user_passkeys WHERE credential_id=?');
-        $stmt->execute([$credId]);
-        return $stmt->fetch() ?: null;
+    /** credential_id の完全一致比較（MySQLは照合順序がciのためBINARY、他は既定でバイナリ比較） */
+    private function credentialIdExpr(): string {
+        return $this->db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' ? 'BINARY credential_id' : 'credential_id';
     }
 
     public static function buildCredentialCandidates(string $credId = '', string $rawId = ''): array {
         $vals = [];
         foreach ([$credId, $rawId] as $src) {
             $s = trim((string)$src);
-            if ($s !== '') $vals[] = $s;
+            if ($s !== '' && strlen($s) <= 1364) $vals[] = $s;
         }
         $add = static function(array &$arr, string $s): void {
             if ($s !== '' && !in_array($s, $arr, true)) $arr[] = $s;
         };
         foreach ($vals as $v) {
-            $add($vals, strtr($v, '-_', '+/')); // base64url -> base64
-            $add($vals, rtrim(strtr($v, '+/', '-_'), '=')); // base64 -> base64url
+            $std = strtr($v, '-_', '+/');
+            $stdNoPad = rtrim($std, '=');
+            $stdPadded = str_pad($stdNoPad, (int)(ceil(strlen($stdNoPad) / 4) * 4), '=');
+            $url = strtr($v, '+/', '-_');
+            $urlNoPad = rtrim($url, '=');
+            $add($vals, $std);
+            $add($vals, $stdNoPad);
+            $add($vals, $stdPadded);
+            $add($vals, $url);
+            $add($vals, $urlNoPad);
         }
         return $vals;
     }
 
-    public function findByCredentialAny(string $credId = '', string $rawId = ''): ?array {
+    public function findByCredentialAny(string $credId = '', string $rawId = '', ?int $userId = null): ?array {
         $cands = self::buildCredentialCandidates($credId, $rawId);
         if (!$cands) return null;
         $ph = implode(',', array_fill(0, count($cands), '?'));
-        $stmt = $this->db->prepare("SELECT * FROM user_passkeys WHERE credential_id IN ($ph) LIMIT 1");
-        $stmt->execute($cands);
+        $sql = 'SELECT * FROM user_passkeys WHERE ' . $this->credentialIdExpr() . " IN ($ph)";
+        $params = $cands;
+        if ($userId !== null) { $sql .= ' AND user_id=?'; $params[] = $userId; }
+        $sql .= ' LIMIT 1';
+        $stmt = $this->db->prepare($sql);
+        $stmt->execute($params);
         return $stmt->fetch() ?: null;
     }
 
-    public function updateSignCount(string $credId, int $count): void {
-        $this->db->prepare('UPDATE user_passkeys SET sign_count=?,last_used_at=NOW() WHERE credential_id=?')->execute([$count,$credId]);
+    public function updateSignCount(string $credId, int $count, ?int $userId = null): void {
+        $expr = $this->credentialIdExpr();
+        if ($userId !== null) {
+            $this->db->prepare("UPDATE user_passkeys SET sign_count=?,last_used_at=? WHERE {$expr}=? AND user_id=?")
+                ->execute([$count,date('Y-m-d H:i:s'),$credId,$userId]);
+        } else {
+            $this->db->prepare("UPDATE user_passkeys SET sign_count=?,last_used_at=? WHERE {$expr}=?")
+                ->execute([$count,date('Y-m-d H:i:s'),$credId]);
+        }
     }
 }
 
@@ -914,33 +1119,35 @@ class TrustedDeviceModel {
     public function create(int $userId, string $selector, string $tokenHash, string $deviceName, string $expiresAt): bool {
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        $own = !$this->db->inTransaction();
         try {
-            $this->db->beginTransaction();
+            if ($own) $this->db->beginTransaction();
             $this->db->prepare(
                 'INSERT INTO user_trusted_devices (user_id,selector,token_hash,device_name_enc,expires_at) VALUES (?,?,?,?,?)'
             )->execute([$userId, $selector, $tokenHash, '', $expiresAt]);
             $newId = (int)$this->db->lastInsertId();
             $this->db->prepare('UPDATE user_trusted_devices SET device_name_enc=? WHERE id=? AND user_id=?')
                 ->execute([Encryption::encrypt($deviceName, $key, Encryption::aad('user_trusted_devices', $newId, 'device_name', $userId)), $newId, $userId]);
-            $this->db->commit();
+            if ($own) $this->db->commit();
             return true;
         } catch (Exception $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            if ($own) DbTx::safeRollback($this->db);
             appLog('error', 'TrustedDeviceModel::create: '.$e->getMessage());
             return false;
         }
     }
 
     public function findValidBySelector(int $userId, string $selector): ?array {
+        // NOW() ではなく PHP 側の時刻で比較する（DBとPHPのタイムゾーン差異で期限がずれないように）
         $stmt = $this->db->prepare(
-            'SELECT * FROM user_trusted_devices WHERE user_id=? AND selector=? AND expires_at > NOW() LIMIT 1'
+            'SELECT * FROM user_trusted_devices WHERE user_id=? AND selector=? AND expires_at > ? LIMIT 1'
         );
-        $stmt->execute([$userId, $selector]);
+        $stmt->execute([$userId, $selector, date('Y-m-d H:i:s')]);
         return $stmt->fetch() ?: null;
     }
 
     public function touch(int $id): void {
-        $this->db->prepare('UPDATE user_trusted_devices SET last_used_at=NOW() WHERE id=?')->execute([$id]);
+        $this->db->prepare('UPDATE user_trusted_devices SET last_used_at=? WHERE id=?')->execute([date('Y-m-d H:i:s'), $id]);
     }
 
     public function getByUser(int $userId): array {
@@ -953,20 +1160,17 @@ class TrustedDeviceModel {
         return array_map(function($r) use ($key) {
             $r['device_name'] = '';
             if (!empty($r['device_name_enc'])) {
-                if ($key === null) {
-                    throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
-                }
-                $plain = Encryption::decrypt($r['device_name_enc'], $key, Encryption::aad('user_trusted_devices', (int)$r['id'], 'device_name', (int)$r['user_id']));
-                if ($plain === null) {
-                    throw new RuntimeException('データの復号に失敗しました（改ざんの可能性があります）。');
-                }
-                $r['device_name'] = $plain;
+                // デバイス名は表示用。復号できなくても設定画面を壊さず、削除できるようにする
+                $plain = $key === null ? null : Encryption::decrypt($r['device_name_enc'], $key, Encryption::aad('user_trusted_devices', (int)$r['id'], 'device_name', (int)$r['user_id']));
+                $r['device_name'] = $plain ?? '（名称を復号できません）';
             }
             return $r;
         }, $stmt->fetchAll());
     }
 
     public function deleteById(int $id, int $userId): bool {
-        return $this->db->prepare('DELETE FROM user_trusted_devices WHERE id=? AND user_id=?')->execute([$id, $userId]);
+        $stmt = $this->db->prepare('DELETE FROM user_trusted_devices WHERE id=? AND user_id=?');
+        $stmt->execute([$id, $userId]);
+        return $stmt->rowCount() > 0;
     }
 }

@@ -41,7 +41,8 @@ class TOTP {
     public static function getOTP(string $secret, int $timestamp = 0): string {
         if ($timestamp === 0) $timestamp = time();
         $key     = self::base32Decode($secret);
-        $counter = pack('J', (int)floor($timestamp / self::PERIOD)); // 64bit big-endian
+        if ($key === '') return ''; // 不正なシークレットから推測可能なコードを作らない
+        $counter = pack('N2', 0, (int)floor($timestamp / self::PERIOD)); // 64bit big-endian（64bit PHPは2106年まで、32bit PHPは2038年まで）
         $hash    = hash_hmac(self::ALGO, $counter, $key, true);
         $offset  = ord($hash[strlen($hash) - 1]) & 0x0F;
         $code    = (
@@ -58,7 +59,8 @@ class TOTP {
      * 合致した場合は $matchedStep へ絶対step番号を格納（呼出側がリプレイガードで使用）
      */
     public static function verify(string $secret, string $userCode, ?int &$matchedStep = null): bool {
-        $userCode = preg_replace('/\s+/', '', $userCode);
+        if ($secret === '') return false; // 空シークレットは誰でも計算できるため拒否
+        $userCode = preg_replace('/[\s-]+/', '', $userCode);
         if (strlen($userCode) !== self::DIGITS) return false;
         $now = time();
         for ($offset = -1; $offset <= 1; $offset++) {
@@ -90,13 +92,14 @@ class TOTP {
     }
 
     /**
-     * バックアップコードを生成（8文字×10個）
-     * 返り値: ['AAAABBBB', 'CCCCDDDD', ...]
+     * バックアップコードを生成（16文字×10個 = 64bit エントロピー）
+     * 旧版の8文字コードも検証側はそのまま受け付ける（保存済みハッシュとの互換）。
+     * 返り値: ['0123456789ABCDEF', ...]
      */
     public static function generateBackupCodes(int $count = 10): array {
         $codes = [];
         for ($i = 0; $i < $count; $i++) {
-            $codes[] = strtoupper(bin2hex(random_bytes(4))); // 8文字16進数
+            $codes[] = strtoupper(bin2hex(random_bytes(8)));
         }
         return $codes;
     }

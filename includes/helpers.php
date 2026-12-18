@@ -5,12 +5,12 @@
 
 /** XSSサニタイズ */
 function h(mixed $str): string {
-    return htmlspecialchars((string)$str, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    return htmlspecialchars((string)$str, ENT_QUOTES | ENT_HTML5 | ENT_SUBSTITUTE, 'UTF-8');
 }
 
-/** 金額フォーマット */
+/** 金額フォーマット（負数は -¥1,234 の形） */
 function formatMoney(int $amount): string {
-    return '¥' . number_format($amount);
+    return ($amount < 0 ? '-' : '') . '¥' . number_format(abs($amount));
 }
 
 /** 日付フォーマット */
@@ -25,9 +25,14 @@ function formatDate(string $date): string {
  */
 function appBase(): string {
     // index.php のあるディレクトリパスをベースとする
-    $script = $_SERVER['SCRIPT_NAME'] ?? '/index.php';
+    // （SCRIPT_NAME に制御文字や引用符が混じってもヘッダ注入にならないよう除去する）
+    $script = (string)preg_replace('/[\x00-\x1F\x7F"\'\\\\]/', '', (string)($_SERVER['SCRIPT_NAME'] ?? '/index.php'));
+    if ($script === '') $script = '/index.php';
     // /kakeibo/index.php → /kakeibo/
-    return rtrim(dirname($script), '/') . '/';
+    $dir = rtrim(dirname($script), '/');
+    $dir = (string)preg_replace('#^/+#', '/', $dir); // //host/ のようなプロトコル相対化を防ぐ
+    if ($dir === '' || $dir === '.') return '/';
+    return '/' . ltrim($dir, '/') . '/';
 }
 
 /** リダイレクト（アプリ内相対パスのみ許可） */
@@ -47,8 +52,8 @@ function redirect(string $path): void {
 
 /** JSへ安全に埋め込むためのJSONエンコード（HTML特殊文字をエスケープ） */
 function jse(mixed $v): string {
-    return json_encode($v, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
-        | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    return (string)json_encode($v, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT
+        | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE);
 }
 
 /** フラッシュメッセージ セット */

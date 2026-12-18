@@ -25,6 +25,9 @@ final class Encryption {
 
     /** 新形式のデータ鍵（base64）を導出 */
     public static function deriveUserKey(string $password, string $userSaltHex): string {
+        if ($userSaltHex === '' || strlen($userSaltHex) % 2 !== 0 || !ctype_xdigit($userSaltHex)) {
+            throw new RuntimeException('ソルトが不正です。');
+        }
         $salt = hex2bin($userSaltHex);
         if ($salt === false || $salt === '') throw new RuntimeException('ソルトが不正です。');
         $userKey = hash_pbkdf2('sha256', $password, $salt, self::PBKDF2_ITER, self::KEY_LENGTH, true);
@@ -123,12 +126,13 @@ final class LegacyCrypto {
     private const LEGACY_ITER = 100000;
 
     public static function available(): bool {
-        return LEGACY_SYSTEM_ENCRYPTION_KEY !== '';
+        return defined('LEGACY_SYSTEM_ENCRYPTION_KEY') && LEGACY_SYSTEM_ENCRYPTION_KEY !== '';
     }
 
     /** 旧形式のデータ鍵（base64）。旧システム鍵が未設定なら null */
     public static function deriveKey(string $password, string $userSaltHex): ?string {
         if (!self::available()) return null;
+        if ($userSaltHex === '' || strlen($userSaltHex) % 2 !== 0 || !ctype_xdigit($userSaltHex)) return null;
         $salt = hex2bin($userSaltHex);
         if ($salt === false || $salt === '') return null;
         $userKey = hash_pbkdf2('sha256', $password, $salt, self::LEGACY_ITER, 32, true);

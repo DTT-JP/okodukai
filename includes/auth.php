@@ -11,10 +11,20 @@
  *    （旧形式のまま、あるいは形式を巻き戻された状態で家計簿画面に入れない）。
  *  - データ復号鍵などの秘密値は Vault 経由でのみセッションに保存する。
  *  - パスワードを検証する全経路にレート制限がかかる。
+ *  - 暗号化データの書込みはユーザー単位のロックで直列化し、パスワード変更中の
+ *    旧鍵書込み（復号不能データの生成）を防ぐ。
  */
+final class LockTimeoutException extends RuntimeException {}
+final class StaleSessionException extends RuntimeException {}
+
 class Auth {
     private PDO $db;
-    private const TRUSTED_DEVICE_COOKIE = 'okodukai_trusted_device';
+    private const TRUSTED_DEVICE_COOKIE_DEFAULT = 'okodukai_trusted_device';
+
+    /** 信頼済みデバイス Cookie 名（複数インストール同居時は config.php で分離） */
+    private static function trustedDeviceCookieName(): string {
+        return defined('TRUSTED_DEVICE_COOKIE_NAME') ? (string)TRUSTED_DEVICE_COOKIE_NAME : self::TRUSTED_DEVICE_COOKIE_DEFAULT;
+    }
     private const TRUSTED_DEVICE_TTL    = 7776000; // 90日
     /** タイミング調整用ダミー（実ハッシュと同じパラメータのArgon2id） */
     private const DUMMY_HASH = '$argon2id$v=19$m=65536,t=4,p=1$VU9nLlRJNDRyTWlqM0cxNw$H8eqGnOslF92nOn+UWnlBbJT48qfi5B5LaNJyZUZ26c';
@@ -22,6 +32,12 @@ class Auth {
     public const FMT_CURRENT = 3;
     /** verifyPassword() がレート制限で拒否したか（呼び出し側のメッセージ切替用） */
     public static bool $lastVerifyBlocked = false;
+    /** このリクエストで取得済みのユーザー書込みロック */
+    private static array $writeLocks = [];
+    /** users.auth_epoch 列の有無（null=未確認。未移行DBでは pwd_changed_at にフォールバック） */
+    private static ?bool $authEpochColumn = null;
+    /** user_2fa.last_otp_step 列の有無（null=未確認。未移行DBではセッション単位のリプレイ防止にフォールバック） */
+    private static ?bool $otpStepColumn = null;
 
     public function __construct() { $this->db = Database::getInstance(); }
 
@@ -48,8 +64,17 @@ class Auth {
 
         try {
             $this->db->beginTransaction();
-            $this->db->prepare('INSERT INTO users (username,password_hash,user_salt,enc_fmt,fmt_mac) VALUES (?,?,?,?,?)')
-                     ->execute([$username, $hash, $salt, self::FMT_CURRENT, '']);
+            $epoch = bin2hex(random_bytes(16));
+            try {
+                $this->db->prepare('INSERT INTO users (username,password_hash,user_salt,enc_fmt,fmt_mac,auth_epoch) VALUES (?,?,?,?,?,?)')
+                         ->execute([$username, $hash, $salt, self::FMT_CURRENT, '', $epoch]);
+            } catch (PDOException $e) {
+                // auth_epoch 未追加の旧DB互換（未知列エラーのときだけ。他のDBエラーは握りつぶさない）
+                if (!self::isUnknownAuthEpochColumn($e)) throw $e;
+                appLog('error', 'register without auth_epoch column: ' . $e->getCode());
+                $this->db->prepare('INSERT INTO users (username,password_hash,user_salt,enc_fmt,fmt_mac) VALUES (?,?,?,?,?)')
+                         ->execute([$username, $hash, $salt, self::FMT_CURRENT, '']);
+            }
             $uid = (int)$this->db->lastInsertId();
             $this->db->prepare('UPDATE users SET fmt_mac=? WHERE id=?')->execute([Encryption::formatMac($key, $uid), $uid]);
             $this->createDefaults($uid, $key);
@@ -57,7 +82,7 @@ class Auth {
             Audit::log('register', $uid);
             return ['success'=>true,'message'=>'ユーザー登録が完了しました。'];
         } catch (Throwable $e) {
-            if ($this->db->inTransaction()) $this->db->rollBack();
+            DbTx::safeRollback($this->db);
             appLog('error', 'Register: ' . get_class($e));
             return $generic;
         }
@@ -77,7 +102,11 @@ class Auth {
         $user = $stmt->fetch();
 
         // KDF(Argon2)は「存在する/しない」にかかわらずちょうど1回だけ実行する
-        $ok = password_verify($password, $user ? (string)$user['password_hash'] : self::DUMMY_HASH);
+        try {
+            $ok = password_verify($password, $user ? (string)$user['password_hash'] : self::DUMMY_HASH);
+        } catch (Throwable $e) {
+            $ok = false;
+        }
         if (!$user || !$ok) {
             if ($user) Audit::log('login_fail', (int)$user['id']);
             return $fail;
@@ -85,18 +114,36 @@ class Auth {
         $uid = (int)$user['id'];
         if (password_needs_rehash((string)$user['password_hash'], PASSWORD_ARGON2ID)) {
             try {
-                $this->db->prepare('UPDATE users SET password_hash=? WHERE id=?')
-                    ->execute([password_hash($password, PASSWORD_ARGON2ID), $uid]);
+                // 並行するパスワード変更を上書きしないよう、読んだ時点のハッシュと一致する場合だけ更新する
+                $this->db->prepare('UPDATE users SET password_hash=? WHERE id=? AND password_hash=?')
+                    ->execute([password_hash($password, PASSWORD_ARGON2ID), $uid, (string)$user['password_hash']]);
             } catch (Throwable $e) { /* 次回に持ち越し */ }
         }
 
         session_regenerate_id(true);
         rotateCsrfToken();
+        // 既存の完全ログイン状態が残っていると pending と混在するため、識別情報を先に破棄する
+        unset($_SESSION['user_id'], $_SESSION['username'], $_SESSION['login_at'], $_SESSION['session_born'], $_SESSION['auth_epoch']);
+        // 前のセッションに残った再認証・設定・インポートの一時状態も引き継がない
+        self::clearImportTemp();
+        unset($_SESSION['reauth_ok'], $_SESSION['reauth_ok_time'], $_SESSION['reauth_purpose'],
+              $_SESSION['reauth_extra'], $_SESSION['reauth_method'], $_SESSION['reauth_export_wallet_id'],
+              $_SESSION['reauth_export_period_from'], $_SESSION['reauth_export_period_to'],
+              $_SESSION['pending_wallet_delete'], $_SESSION['settings_intent'], $_SESSION['settings_intent_data'],
+              $_SESSION['settings_intent_at'],
+              $_SESSION['wa_challenges'], $_SESSION['totp_setup_at'], $_SESSION['totp_backup_at'],
+              $_SESSION['totp_backup_nonce'], $_SESSION['backup_pw_at'], $_SESSION['flash']);
         self::clearPending();
         Vault::begin();
 
-        $key3 = Encryption::deriveUserKey($password, (string)$user['user_salt']);
-        $mac  = Encryption::formatMac($key3, $uid);
+        try {
+            $key3 = Encryption::deriveUserKey($password, (string)$user['user_salt']);
+            $mac  = Encryption::formatMac($key3, $uid);
+        } catch (Throwable $e) {
+            Audit::log('key_derive_failed', $uid);
+            self::destroyPendingSession();
+            return ['success'=>false,'message'=>'データの整合性を確認できませんでした。管理者に連絡してください。'];
+        }
         $storedMac = (string)($user['fmt_mac'] ?? '');
         $fmt  = (int)$user['enc_fmt'];
         $macOk = $storedMac !== '' && hash_equals($mac, $storedMac);
@@ -127,19 +174,41 @@ class Auth {
         $_SESSION['pending_username'] = $username;
         $_SESSION['pending_fmt']      = $fmt;
         $_SESSION['pending_started']  = time();
-        Vault::put('pending_enc_key', $key3);
-        if ($legacyKey !== null) Vault::put('pending_legacy_key', $legacyKey);
+        if (!Vault::put('pending_enc_key', $key3)) {
+            self::destroyPendingSession();
+            return ['success'=>false,'message'=>'セッションを開始できませんでした。Cookieを有効にして再度お試しください。'];
+        }
+        if ($legacyKey !== null && !Vault::put('pending_legacy_key', $legacyKey)) {
+            self::destroyPendingSession();
+            return ['success'=>false,'message'=>'セッションを開始できませんでした。Cookieを有効にして再度お試しください。'];
+        }
 
-        $tfm  = new TwoFAModel();
-        $totp = $tfm->getTOTP($uid);   // 旧形式ユーザーは旧鍵で読み取り（読取専用）
-        if ($totp && $totp['enabled']) {
+        $tfm = new TwoFAModel();
+        $totp = null; $totpBroken = false;
+        try {
+            $totp = $tfm->getTOTP($uid);   // 旧形式ユーザーは旧鍵で読み取り（読取専用）
+        } catch (Throwable $e) {
+            // TOTP秘密が読めなくても、パスキーやバックアップコードでの2FAは許可する
+            $totpBroken = true;
+            Audit::log('login_totp_unreadable', $uid);
+        }
+        try {
+            $hasPasskey = $tfm->hasPasskey($uid);
+            $passkeyIds = $tfm->getCredentialIds($uid);
+        } catch (Throwable $e) {
+            Audit::log('login_2fa_read_failed', $uid);
+            self::destroyPendingSession();
+            return ['success'=>false,'message'=>'データの整合性を確認できませんでした。管理者に連絡してください。'];
+        }
+        $hasTotp = (bool)($totp && $totp['enabled']);
+        if ($hasTotp || $hasPasskey || $totpBroken) {
             if ($tfm->getTrustedDeviceEnabled($uid) && self::isTrustedDevice($uid)) {
                 Audit::log('login_trusted_device', $uid);
                 return ['success'=>true] + self::afterSecondFactor();
             }
-            // ★ 2FA検証が通るまで完全ログインにしない
+            // ★ 2FA検証が通るまで完全ログインにしない（TOTPが無くパスキーだけでも必須）
             $_SESSION['pending_2fa'] = true;
-            $_SESSION['login_tf']    = ['has_passkey'=>$tfm->hasPasskey($uid), 'passkey_ids'=>$tfm->getCredentialIds($uid)];
+            $_SESSION['login_tf']    = ['has_passkey'=>$hasPasskey, 'has_totp'=>($hasTotp || $totpBroken), 'passkey_ids'=>$passkeyIds];
             Security::ensureChallenge('login2fa');
             return ['success'=>true,'need_2fa'=>true];
         }
@@ -151,11 +220,11 @@ class Auth {
      * 返り値: ['done'=>true] 完全ログイン済み / ['need_mig'=>true] 移行ゲートへ
      */
     public static function afterSecondFactor(): array {
-        if (empty($_SESSION['pending_uid']) || !Vault::has('pending_enc_key')) return [];
+        if (empty($_SESSION['pending_uid']) || !Vault::has('pending_enc_key')) return ['failed'=>true];
         unset($_SESSION['pending_2fa'], $_SESSION['login_tf']);
         Security::clearChallenge('login2fa');
         if ((int)($_SESSION['pending_fmt'] ?? 0) === self::FMT_CURRENT) {
-            return self::completeFromPending() ? ['done'=>true] : [];
+            return self::completeFromPending() ? ['done'=>true] : ['failed'=>true];
         }
         $_SESSION['migrate_gate']   = true;
         $_SESSION['pending_started'] = time();
@@ -166,7 +235,7 @@ class Auth {
     public static function isPendingMigration(): bool {
         return !empty($_SESSION['migrate_gate']) && empty($_SESSION['pending_2fa'])
             && !empty($_SESSION['pending_uid']) && Vault::has('pending_enc_key')
-            && (int)($_SESSION['pending_fmt'] ?? 0) === self::FMT_LEGACY;
+            && (int)($_SESSION['pending_fmt'] ?? 0) !== self::FMT_CURRENT;
     }
 
     /** 2FA待ち状態か */
@@ -177,7 +246,7 @@ class Auth {
     /** 旧形式ユーザーの認証途中か（2FA用の読取専用復号を許可する条件） */
     public static function isPendingLegacy(): bool {
         return !empty($_SESSION['pending_uid']) && empty($_SESSION['user_id'])
-            && (int)($_SESSION['pending_fmt'] ?? 0) === self::FMT_LEGACY && Vault::has('pending_legacy_key');
+            && (int)($_SESSION['pending_fmt'] ?? 0) !== self::FMT_CURRENT && Vault::has('pending_legacy_key');
     }
 
     /**
@@ -189,24 +258,41 @@ class Auth {
         $uid = (int)($_SESSION['pending_uid'] ?? 0);
         $key = Vault::get('pending_enc_key');
         if ($uid <= 0 || $key === null) return false;
-        $st = Database::getInstance()->prepare('SELECT enc_fmt, fmt_mac FROM users WHERE id=?');
-        $st->execute([$uid]);
-        $row = $st->fetch();
+        try {
+            $st = Database::getInstance()->prepare('SELECT enc_fmt, fmt_mac, auth_epoch FROM users WHERE id=?');
+            $st->execute([$uid]);
+            $row = $st->fetch();
+        } catch (PDOException $e) {
+            // auth_epoch 未追加の旧DBでもログインを継続できる（未知列エラーのときだけ）
+            if (!self::isUnknownAuthEpochColumn($e)) throw $e;
+            $st = Database::getInstance()->prepare('SELECT enc_fmt, fmt_mac FROM users WHERE id=?');
+            $st->execute([$uid]);
+            $row = $st->fetch();
+            if ($row) $row['auth_epoch'] = '';
+        }
         if (!$row || (int)$row['enc_fmt'] !== self::FMT_CURRENT
             || !hash_equals(Encryption::formatMac($key, $uid), (string)$row['fmt_mac'])) {
             Audit::log('complete_login_refused', $uid, 'format state invalid');
             return false;
         }
+        if (!Vault::put('enc_key', $key)) {
+            Audit::log('login_vault_store_failed', $uid);
+            return false;
+        }
         $_SESSION['user_id']      = $uid;
-        $_SESSION['username']     = (string)$_SESSION['pending_username'];
+        $_SESSION['username']     = (string)($_SESSION['pending_username'] ?? '');
         $_SESSION['login_at']     = time();
         $_SESSION['session_born'] = time();
-        Vault::put('enc_key', $key);
+        $_SESSION['auth_epoch']   = (string)($row['auth_epoch'] ?? '');
         Vault::forget('pending_enc_key', 'pending_legacy_key');
         unset($_SESSION['pending_uid'], $_SESSION['pending_username'], $_SESSION['pending_fmt'],
               $_SESSION['pending_started'], $_SESSION['migrate_gate'], $_SESSION['mig_state'],
               $_SESSION['pending_2fa'], $_SESSION['login_tf']);
         Security::clearChallenge('login2fa');
+        // 2FA 通過（権限昇格）後にもセッションIDを再生成する
+        try {
+            if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) session_regenerate_id(true);
+        } catch (Throwable $e) { appLog('error', 'completeFromPending regenerate: ' . get_class($e)); }
         rotateCsrfToken();
         Audit::log('login_ok', $uid);
         return true;
@@ -221,9 +307,28 @@ class Auth {
     /** ゲート操作のたびにアイドル時間をリセット */
     public static function touchPending(): void { $_SESSION['pending_started'] = time(); }
 
+    /** 中断された移行のロック・ステージングを（自分が保持している場合のみ）片付ける */
+    private static function cleanupMigration(): void {
+        $uid   = (int)($_SESSION['pending_uid'] ?? 0);
+        $token = (string)($_SESSION['mig_lock_token'] ?? '');
+        if ($uid <= 0 || $token === '') return;
+        try {
+            $db  = Database::getInstance();
+            $del = $db->prepare('DELETE FROM enc_migration_lock WHERE uid=? AND token=?');
+            $del->execute([$uid, $token]);
+            if ($del->rowCount() > 0) {
+                $db->prepare('DELETE FROM enc_migration_staging WHERE uid=?')->execute([$uid]);
+            }
+        } catch (Throwable $e) {
+            appLog('error', 'cleanupMigration: ' . get_class($e));
+        }
+    }
+
     private static function clearPending(): void {
+        self::cleanupMigration();
         unset($_SESSION['pending_uid'], $_SESSION['pending_username'], $_SESSION['pending_fmt'], $_SESSION['pending_started'],
-              $_SESSION['pending_2fa'], $_SESSION['migrate_gate'], $_SESSION['mig_state'], $_SESSION['login_tf']);
+              $_SESSION['pending_2fa'], $_SESSION['migrate_gate'], $_SESSION['mig_state'], $_SESSION['login_tf'],
+              $_SESSION['mig_lock_token'], $_SESSION['mig_failed']);
         Vault::forget('pending_enc_key', 'pending_legacy_key');
     }
 
@@ -239,10 +344,19 @@ class Auth {
         self::destroySession();
     }
 
+    /** アップロード済みのインポート用一時CSVを削除する */
+    private static function clearImportTemp(): void {
+        $p = $_SESSION['import_tmp_path'] ?? '';
+        if (is_string($p) && $p !== '' && is_file($p)) @unlink($p);
+        unset($_SESSION['import_tmp_path'], $_SESSION['import_uploaded_at'], $_SESSION['import_tmp_name']);
+    }
+
     public static function destroySession(): void {
+        self::cleanupMigration();
+        self::clearImportTemp();
         $_SESSION = [];
         Vault::destroy();
-        if (ini_get('session.use_cookies')) {
+        if (ini_get('session.use_cookies') && !headers_sent()) {
             $p = session_get_cookie_params();
             setcookie(session_name(), '', ['expires'=>time()-42000,'path'=>$p['path'],'domain'=>$p['domain'],
                 'secure'=>$p['secure'],'httponly'=>$p['httponly'],'samesite'=>'Lax']);
@@ -252,26 +366,165 @@ class Auth {
 
     public static function check(): bool {
         if (!empty($_SESSION['pending_2fa'])) return false;
-        if (empty($_SESSION['user_id']) || empty($_SESSION['session_born']) || !Vault::has('enc_key')) return false;
+        if (empty($_SESSION['user_id']) || empty($_SESSION['session_born'])) return false;
+        if (!Vault::has('enc_key')) { self::expireSession(); return false; }
         $now = time();
-        if ($now - (int)($_SESSION['login_at'] ?? 0) > SESSION_LIFETIME)           { self::destroySession(); return false; }
-        if ($now - (int)($_SESSION['session_born'] ?? 0) > SESSION_ABSOLUTE_LIFETIME) { self::destroySession(); return false; }
-        if (!self::pwdEpochAllows((int)$_SESSION['user_id'], (int)$_SESSION['session_born'])) { self::destroySession(); return false; }
+        if ($now - (int)($_SESSION['login_at'] ?? 0) > SESSION_LIFETIME)           { self::expireSession(); return false; }
+        if ($now - (int)($_SESSION['session_born'] ?? 0) > SESSION_ABSOLUTE_LIFETIME) { self::expireSession(); return false; }
+        if (!self::pwdEpochAllows((int)$_SESSION['user_id'], (int)$_SESSION['session_born'])) { self::expireSession(); return false; }
         $_SESSION['login_at'] = $now;
         return true;
     }
 
-    /** セッション開始時刻が pwd_changed_at 以降か（確認できない場合は fail-closed で無効扱い） */
+    /**
+     * 期限切れセッションを破棄し、同一リクエストでログイン画面を描画できるよう
+     * 新しいセッションIDと CSRF トークンを用意する（完全ログアウトは destroySession）。
+     */
+    private static function expireSession(): void {
+        self::cleanupMigration();
+        self::clearImportTemp();
+        $_SESSION = [];
+        Vault::destroy();
+        if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) {
+            try { session_regenerate_id(true); } catch (Throwable $e) { appLog('error', 'expireSession regenerate: ' . get_class($e)); }
+        }
+        $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
+    }
+
+    /**
+     * 暗号化データを書き込む処理の前に、ユーザー単位の書込みロックを取得する。
+     * 取得後にセッション世代（pwd_changed_at）を確認するため、
+     * 「パスワード変更が先に完了 → 旧鍵で書込み」という競合を防げる。
+     * MySQL/MariaDB では GET_LOCK（接続終了で自動解放）、それ以外（テスト等）はプロセス内のみ。
+     */
+    public static function acquireUserWriteLock(int $userId, bool $checkEpoch = true): void {
+        if ($userId <= 0) throw new StaleSessionException('invalid user');
+        $db = Database::getInstance();
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql' && !isset(self::$writeLocks[$userId])) {
+            $st = $db->prepare('SELECT GET_LOCK(?, 30)');
+            $st->execute(['okodukai_u_' . $userId]);
+            if ((int)$st->fetchColumn() !== 1) throw new LockTimeoutException('write lock timeout');
+            self::$writeLocks[$userId] = true;
+        }
+        if ($checkEpoch && !empty($_SESSION['session_born'])) {
+            $row = self::epochRow($userId);
+            if (!$row || !self::rowEpochAllows($row, (int)$_SESSION['session_born'])) {
+                throw new StaleSessionException('stale session');
+            }
+        }
+    }
+
+    /** このリクエストで取得したユーザー書込みロックを解放する（読取り専用の長時間処理の前など） */
+    public static function releaseUserWriteLock(int $userId): void {
+        if (!isset(self::$writeLocks[$userId])) return;
+        try {
+            $st = Database::getInstance()->prepare('SELECT RELEASE_LOCK(?)');
+            $st->execute(['okodukai_u_' . $userId]);
+        } catch (Throwable $e) {
+            appLog('error', 'releaseUserWriteLock: ' . get_class($e));
+        }
+        unset(self::$writeLocks[$userId]);
+    }
+
+    /** 2FA待ちセッションの復号鍵が現在もDBの形式状態と一致するか（パスワード変更との競合検知） */
+    public static function pendingKeyIsCurrent(int $userId): bool {
+        $key = Vault::get('pending_enc_key');
+        if ($key === null || $userId <= 0) return false;
+        try {
+            $st = Database::getInstance()->prepare('SELECT enc_fmt, fmt_mac FROM users WHERE id=?');
+            $st->execute([$userId]);
+            $row = $st->fetch();
+            if (!$row) return false;
+            if ((int)$row['enc_fmt'] !== self::FMT_CURRENT) return true; // 旧形式は移行時に照合される
+            return (string)$row['fmt_mac'] !== ''
+                && hash_equals(Encryption::formatMac($key, $userId), (string)$row['fmt_mac']);
+        } catch (Throwable $e) {
+            return false;
+        }
+    }
+
+    /** auth_epoch 列が無いことによる PDO 例外か（他のDBエラーを握りつぶさない） */
+    private static function isUnknownAuthEpochColumn(PDOException $e): bool {
+        $msg = $e->getMessage();
+        return str_contains($msg, 'auth_epoch')
+            && ((string)$e->getCode() === '42S22'
+                || str_contains($msg, 'no such column')
+                || str_contains($msg, 'has no column named')
+                || str_contains($msg, 'Unknown column'));
+    }
+
+    /**
+     * users の世代情報を取得する。auth_epoch 列が無い旧DBでは pwd_changed_at のみで動作する。
+     */
+    private static function epochRow(int $uid): ?array {
+        $db = Database::getInstance();
+        if (self::$authEpochColumn !== false) {
+            try {
+                $st = $db->prepare('SELECT pwd_changed_at, auth_epoch FROM users WHERE id=?');
+                $st->execute([$uid]);
+                $row = $st->fetch();
+                self::$authEpochColumn = true;
+                return $row ?: null;
+            } catch (PDOException $e) {
+                if (!self::isUnknownAuthEpochColumn($e)) {
+                    if (str_contains($e->getMessage(), 'pwd_changed_at')) {
+                        appLog('error', 'users.pwd_changed_at is missing; run migrations/001_upgrade_from_v1.sql');
+                    }
+                    throw $e;
+                }
+                self::$authEpochColumn = false;
+                appLog('error', 'users.auth_epoch is missing; run migrations/001_upgrade_from_v1.sql');
+            }
+        }
+        $st = $db->prepare("SELECT pwd_changed_at, '' AS auth_epoch FROM users WHERE id=?");
+        $st->execute([$uid]);
+        $row = $st->fetch();
+        return $row ?: null;
+    }
+
+    /**
+     * セッション開始時刻が現在の認証世代に属するか。
+     * auth_epoch があればそれを優先（同一秒のパスワード変更も確実に検知）、
+     * 無ければ従来どおり pwd_changed_at（秒）で判定する。
+     */
+    private static function rowEpochAllows(array $row, int $born): bool {
+        $dbEpoch = (string)($row['auth_epoch'] ?? '');
+        if ($dbEpoch !== '') {
+            // epoch 一致に加え、秒精度の pwd_changed_at も確認する（手動更新などの取りこぼし防止）
+            return hash_equals($dbEpoch, (string)($_SESSION['auth_epoch'] ?? ''))
+                && $born >= (int)($row['pwd_changed_at'] ?? 0);
+        }
+        return $born >= (int)($row['pwd_changed_at'] ?? 0);
+    }
+
+    /** セッション開始時刻が現在の認証世代に属するか（確認できない場合は fail-closed で無効扱い） */
     private static function pwdEpochAllows(int $uid, int $born): bool {
         try {
-            $st = Database::getInstance()->prepare('SELECT pwd_changed_at FROM users WHERE id=?');
-            $st->execute([$uid]);
-            $row = $st->fetch();
-            return $row ? ($born >= (int)$row['pwd_changed_at']) : false;
+            $row = self::epochRow($uid);
+            return $row ? self::rowEpochAllows($row, $born) : false;
         } catch (Throwable $e) {
             appLog('error', 'pwdEpoch check failed: ' . get_class($e));
             return false;
         }
+    }
+
+    /**
+     * リクエスト途中でパスワード変更が完了した場合の検知。
+     * 失効していればセッションを切り替えて true を返す（呼び出し側はログインへリダイレクト）。
+     */
+    public static function forceExpireIfStale(): bool {
+        $uid = (int)($_SESSION['user_id'] ?? 0);
+        if ($uid <= 0) return false;
+        try {
+            $row = self::epochRow($uid);
+            $stale = !$row || !self::rowEpochAllows($row, (int)($_SESSION['session_born'] ?? 0));
+        } catch (Throwable $e) {
+            return false;
+        }
+        if (!$stale) return false;
+        self::expireSession();
+        $_SESSION['flash'] = ['type'=>'error','message'=>'セッションの有効期限が切れました。再度ログインしてください。'];
+        return true;
     }
 
     public static function requireLogin(): void {
@@ -289,28 +542,108 @@ class Auth {
     public static function verifyPassword(int $userId, string $password): bool {
         self::$lastVerifyBlocked = false;
         if ($userId <= 0 || $password === '' || strlen($password) > Encryption::MAX_PASSWORD_BYTES) return false;
-        $rl = Security::rate('pwverify');
+        $rl = Security::rate('pwverify', 'user:'.$userId); // IPを変えても回避できないようユーザー単位
         if ($rl->isBlocked()) { self::$lastVerifyBlocked = true; return false; }
         $st = Database::getInstance()->prepare('SELECT password_hash FROM users WHERE id=?');
         $st->execute([$userId]);
         $row = $st->fetch();
-        $ok = $row && password_verify($password, (string)$row['password_hash']);
+        try {
+            $ok = $row && password_verify($password, (string)$row['password_hash']);
+        } catch (Throwable $e) {
+            $ok = false;
+        }
         if ($ok) $rl->recordSuccess(); else { $rl->recordFailure(); Audit::log('password_verify_fail', $userId); }
         return (bool)$ok;
     }
 
-    /** 再認証: TOTPコードのみ（バックアップコードはログイン時専用） */
+    /** last_otp_step 列が使えるか（結果はリクエスト内でキャッシュ） */
+    public static function otpStepGuardSupported(): bool {
+        if (self::$otpStepColumn !== null) return self::$otpStepColumn;
+        try {
+            $st = Database::getInstance()->prepare('SELECT last_otp_step FROM user_2fa LIMIT 1');
+            $st->execute();
+            self::$otpStepColumn = true;
+        } catch (PDOException $e) {
+            if (!self::isUnknownOtpStepColumn($e)) throw $e;
+            self::$otpStepColumn = false;
+        }
+        return self::$otpStepColumn;
+    }
+
+    /**
+     * TOTP step を使用済みとして記録する（DBで原子的に単一使用を保証）。
+     * last_otp_step 列が無い旧DBでは、従来のセッション単位ガードにフォールバックする。
+     */
+    public static function acceptOtpStep(int $userId, int $step, string $ctx = 'otp'): bool {
+        if ($userId <= 0 || $step <= 0) return false;
+        if (!self::otpStepGuardSupported()) return Security::isNewOtpStep($ctx, $step);
+        try {
+            $st = Database::getInstance()->prepare(
+                'UPDATE user_2fa SET last_otp_step=? WHERE user_id=? AND enabled=1 AND COALESCE(last_otp_step, 0) < ?'
+            );
+            // 数値比較がDBの型推論に依存しないよう明示的に整数バインドする
+            $st->bindValue(1, $step, PDO::PARAM_INT);
+            $st->bindValue(2, $userId, PDO::PARAM_INT);
+            $st->bindValue(3, $step, PDO::PARAM_INT);
+            $st->execute();
+            return $st->rowCount() === 1;
+        } catch (PDOException $e) {
+            if (!self::isUnknownOtpStepColumn($e)) throw $e;
+            self::$otpStepColumn = false;
+            return Security::isNewOtpStep($ctx, $step);
+        } catch (Throwable $e) {
+            appLog('error', 'acceptOtpStep failed: ' . get_class($e));
+            return false;
+        }
+    }
+
+    /** TOTP 秘密の再設定時に使用済み step をリセットする（列が無い旧DBでは何もしない） */
+    public static function resetOtpStep(int $userId): void {
+        if (!self::otpStepGuardSupported()) return;
+        try {
+            Database::getInstance()->prepare('UPDATE user_2fa SET last_otp_step=0 WHERE user_id=?')->execute([$userId]);
+        } catch (PDOException $e) {
+            if (!self::isUnknownOtpStepColumn($e)) throw $e;
+            self::$otpStepColumn = false;
+        }
+    }
+
+    /** last_otp_step 列が無いことによる PDO 例外か */
+    private static function isUnknownOtpStepColumn(PDOException $e): bool {
+        $msg = $e->getMessage();
+        return str_contains($msg, 'last_otp_step')
+            && ((string)$e->getCode() === '42S22'
+                || str_contains($msg, 'no such column')
+                || str_contains($msg, 'has no column named')
+                || str_contains($msg, 'Unknown column'));
+    }
+
+    /** 再認証: TOTPコードまたはバックアップコード（パスキーは別ハンドラ） */
     public static function verifyReauth(string $code): bool {
         $uid = (int)($_SESSION['user_id'] ?? 0);
         if (!$uid) return false;
         $tfm  = new TwoFAModel();
-        $totp = $tfm->getTOTP($uid);
-        if (!$totp || !$totp['enabled']) return false;
         $code = preg_replace('/[\s-]/', '', $code);
-        if (!preg_match('/^\d{6}$/', $code)) return false;
-        $step = null;
-        if (!TOTP::verify((string)$totp['secret'], $code, $step)) return false;
-        return Security::isNewOtpStep('reauth', (int)$step);
+        $code = is_string($code) ? $code : '';
+        $totpOk = false;
+        try {
+            $totp = $tfm->getTOTP($uid);
+            if ($totp && $totp['enabled'] && preg_match('/^\d{6}$/', $code)) {
+                $step = null;
+                if (TOTP::verify((string)$totp['secret'], $code, $step)) {
+                    $totpOk = self::acceptOtpStep($uid, (int)$step, 'reauth:'.$uid);
+                }
+            }
+        } catch (Throwable $e) {
+            // TOTP秘密が壊れていてもバックアップコードでの回復は許可する
+            appLog('error', 'verifyReauth TOTP read failed: ' . get_class($e));
+        }
+        if ($totpOk) return true;
+        // バックアップコード（8〜32文字の英数字）は使用した時点で消費される
+        if (strlen($code) >= 8 && strlen($code) <= 32) {
+            return $tfm->verifyBackupCode($uid, $code);
+        }
+        return false;
     }
 
     /**
@@ -329,7 +662,10 @@ class Auth {
         if (!$oldKey) return ['success'=>false,'message'=>'セッションが無効です。再ログインしてください。'];
 
         $db = Database::getInstance();
+        $committed = false;
+        $stateUnknown = false;
         try {
+            self::acquireUserWriteLock($userId); // 他セッションの書込みと直列化（取得後に世代を再確認）
             $newSalt = Encryption::generateUserSalt();
             $newKey  = Encryption::deriveUserKey($newPassword, $newSalt);
             $newHash = password_hash($newPassword, PASSWORD_ARGON2ID);
@@ -343,27 +679,79 @@ class Auth {
                 self::reencryptTableColumn($db, $t, $c, $userId, $oldKey, $newKey, $nullable);
             }
             $now = time();
-            $db->prepare('UPDATE users SET password_hash=?, user_salt=?, pwd_changed_at=?, fmt_mac=? WHERE id=?')
-               ->execute([$newHash, $newSalt, $now, Encryption::formatMac($newKey, $userId), $userId]);
+            $newEpoch = bin2hex(random_bytes(16));
+            $newMac   = Encryption::formatMac($newKey, $userId);
+            $epochApplied = self::$authEpochColumn !== false;
+            $sql = 'UPDATE users SET password_hash=?, user_salt=?, pwd_changed_at=?, fmt_mac=?'
+                 . ($epochApplied ? ', auth_epoch=?' : '') . ' WHERE id=?';
+            $params = [$newHash, $newSalt, $now, $newMac];
+            if ($epochApplied) $params[] = $newEpoch;
+            $params[] = $userId;
+            try {
+                $upUser = $db->prepare($sql);
+                $upUser->execute($params);
+            } catch (PDOException $e) {
+                // auth_epoch 未追加の旧DB互換（未知列エラーのときだけ）
+                if (!$epochApplied || !self::isUnknownAuthEpochColumn($e)) throw $e;
+                self::$authEpochColumn = false;
+                $epochApplied = false;
+                $upUser = $db->prepare('UPDATE users SET password_hash=?, user_salt=?, pwd_changed_at=?, fmt_mac=? WHERE id=?');
+                $upUser->execute([$newHash, $newSalt, $now, $newMac, $userId]);
+            }
+            if ($upUser->rowCount() !== 1) throw new RuntimeException('users update failed');
             $db->commit();
-            Vault::put('enc_key', $newKey);
+            $committed = true;
+            if (!Vault::put('enc_key', $newKey)) {
+                // DBは変更済み。セッションの鍵を保持できないので再ログインさせる
+                self::expireSession();
+                return ['success'=>true,'message'=>'パスワードを変更しました。再度ログインしてください。'];
+            }
+            // パスワード変更に合わせて Vault の Cookie 鍵もローテーションする（失敗しても旧鍵で動作継続）
+            if (!Vault::rotate()) appLog('error', 'ChangePassword: vault key rotation failed');
             $_SESSION['session_born'] = $now;
             $_SESSION['login_at']     = $now;
-            session_regenerate_id(true);
+            if ($epochApplied) $_SESSION['auth_epoch'] = $newEpoch; else unset($_SESSION['auth_epoch']);
+            // ここから先はDB変更済み。失敗しても「変更されていない」と誤報しない
+            try {
+                if (session_status() === PHP_SESSION_ACTIVE && !headers_sent()) session_regenerate_id(true);
+            } catch (Throwable $e) { appLog('error', 'ChangePassword session regenerate: ' . get_class($e)); }
             self::clearTrustedDeviceCookie();
+            unset($_SESSION['reauth_ok'], $_SESSION['reauth_ok_time'], $_SESSION['reauth_purpose'],
+                  $_SESSION['reauth_extra'], $_SESSION['reauth_method']);
             Audit::log('password_changed', $userId, 'trusted devices revoked');
             return ['success'=>true,'message'=>'パスワードを変更しました。信頼済みデバイスはすべて解除されました。'];
         } catch (Throwable $e) {
-            if ($db->inTransaction()) $db->rollBack();
+            DbTx::safeRollback($db);
+            // commit 自体の成否が曖昧な場合（サーバ側で成功後に例外等）は、別接続で DB の状態を確認する
+            if (!$committed && isset($newSalt, $newHash)) {
+                try {
+                    $verifyDb = Database::createConnection();
+                    $chk = $verifyDb->prepare('SELECT 1 FROM users WHERE id=? AND user_salt=? AND password_hash=?');
+                    $chk->execute([$userId, $newSalt, $newHash]);
+                    if ($chk->fetchColumn()) $committed = true;
+                } catch (Throwable $e2) {
+                    $stateUnknown = true;
+                    appLog('error', 'ChangePassword state check: ' . get_class($e2));
+                }
+            }
             appLog('error', 'ChangePassword: ' . get_class($e) . ' ' . $e->getMessage());
-            return ['success'=>false,'message'=>'パスワード変更に失敗しました。データは変更されていません。'];
+            return $committed
+                ? ['success'=>true,'message'=>'パスワードは変更されました。再度ログインしてください。']
+                : ($stateUnknown
+                    ? ['success'=>false,'message'=>'パスワード変更の結果を確認できませんでした。新しいパスワードでログインできるかお試しください。']
+                    : ['success'=>false,'message'=>'パスワード変更に失敗しました。データは変更されていません。']);
         }
     }
 
     private static function reencryptTableColumn(PDO $db, string $table, string $column, int $userId, string $oldKey, string $newKey, bool $nullable): void {
         // テーブル名・カラム名は呼び出し側の固定リテラルのみ
         $field = substr($column, 0, -4); // name_enc → name
-        $rows = $db->prepare("SELECT id, {$column} AS enc_val" . Encryption::bindColumns($table) . " FROM {$table} WHERE user_id=?");
+        // 無効化済みの2FA行は対象外（移行ゲートでも変換しないため、旧形式セルで失敗しないように）
+        $where  = $table === 'user_2fa' ? 'user_id=? AND enabled=1' : 'user_id=?';
+        $sql = "SELECT id, {$column} AS enc_val" . Encryption::bindColumns($table) . " FROM {$table} WHERE {$where}";
+        // MySQL では行ロックして、同時更新との競合で暗号文を壊さないようにする
+        if ($db->getAttribute(PDO::ATTR_DRIVER_NAME) === 'mysql') $sql .= ' FOR UPDATE';
+        $rows = $db->prepare($sql);
         $rows->execute([$userId]);
         $up = $db->prepare("UPDATE {$table} SET {$column}=? WHERE id=? AND user_id=?");
         foreach ($rows->fetchAll() as $r) {
@@ -375,7 +763,12 @@ class Auth {
             $aad   = Encryption::aad($table, (int)$r['id'], $field, $userId, Encryption::bindFor($table, $r));
             $plain = Encryption::decrypt((string)$enc, $oldKey, $aad);
             if ($plain === null) throw new RuntimeException("{$table}.{$column}#{$r['id']} の復号に失敗しました。");
-            $up->execute([Encryption::encrypt($plain, $newKey, $aad), (int)$r['id'], $userId]);
+            $newEnc = Encryption::encrypt($plain, $newKey, $aad);
+            // 書込み前に新鍵で読み直し、元の平文と完全一致することを確認する
+            if (Encryption::decrypt($newEnc, $newKey, $aad) !== $plain) {
+                throw new RuntimeException("{$table}.{$column}#{$r['id']} の再暗号化検証に失敗しました。");
+            }
+            $up->execute([$newEnc, (int)$r['id'], $userId]);
         }
     }
 
@@ -387,7 +780,7 @@ class Auth {
         $token = bin2hex(random_bytes(32));
         $exp = time() + self::TRUSTED_DEVICE_TTL;
         if (!(new TrustedDeviceModel())->create($userId, $selector, hash('sha256', $token), $deviceName, date('Y-m-d H:i:s', $exp))) return false;
-        setcookie(self::TRUSTED_DEVICE_COOKIE, $selector . '.' . $token, [
+        setcookie(self::trustedDeviceCookieName(), $selector . '.' . $token, [
             'expires'=>$exp,'path'=>'/','secure'=>isHttps(),'httponly'=>true,'samesite'=>'Lax',
         ]);
         Audit::log('trusted_device_registered', $userId);
@@ -395,16 +788,19 @@ class Auth {
     }
 
     public static function clearTrustedDeviceCookie(): void {
-        setcookie(self::TRUSTED_DEVICE_COOKIE, '', [
+        if (headers_sent()) return;
+        setcookie(self::trustedDeviceCookieName(), '', [
             'expires'=>time()-3600,'path'=>'/','secure'=>isHttps(),'httponly'=>true,'samesite'=>'Lax',
         ]);
     }
 
     public static function isTrustedDevice(int $userId): bool {
-        $raw = $_COOKIE[self::TRUSTED_DEVICE_COOKIE] ?? '';
+        $raw = $_COOKIE[self::trustedDeviceCookieName()] ?? '';
         if (!is_string($raw) || $raw === '' || $userId <= 0) return false;
         $parts = explode('.', $raw);
-        if (count($parts) !== 2 || $parts[0] === '' || $parts[1] === '') return false;
+        if (count($parts) !== 2
+            || preg_match('/^[0-9a-f]{32}$/', $parts[0]) !== 1
+            || preg_match('/^[0-9a-f]{64}$/', $parts[1]) !== 1) return false;
         $model = new TrustedDeviceModel();
         $row = $model->findValidBySelector($userId, $parts[0]);
         if (!$row) return false;
@@ -425,8 +821,12 @@ class Auth {
     }
     public static function clearTotpSetup(): void { Vault::forget('totp_setup'); unset($_SESSION['totp_setup_at']); }
 
-    /** バックアップZIPのパスワード（ダウンロードまで/5分） */
-    public static function setBackupPassword(string $pw): void { Vault::put('backup_pw', $pw); $_SESSION['backup_pw_at'] = time(); }
+    /** バックアップZIPのパスワード（ダウンロードまで/5分）。保存できなければ false */
+    public static function setBackupPassword(string $pw): bool {
+        if (!Vault::put('backup_pw', $pw)) return false;
+        $_SESSION['backup_pw_at'] = time();
+        return true;
+    }
     public static function backupPassword(): string {
         if (time() - (int)($_SESSION['backup_pw_at'] ?? 0) > self::BACKUP_PW_TTL) { self::clearBackupPassword(); return ''; }
         return (string)Vault::get('backup_pw');
