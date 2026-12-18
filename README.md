@@ -1,158 +1,57 @@
-# 💰 お小遣い帳アプリ
+# 💰 お小遣い帳（okodukai）
 
-AES-256-GCM暗号化対応のセキュアなPHP家計管理アプリ。
+見た目・機能・DBスキーマ・暗号化形式（AES-256-GCM + AAD）を維持したまま、**Cloudflare Pages（FE）** と **シンフリー鯖 PHP API（BE / Cloudflare Origin Rules 経由）** に完全分離し、将来的なクライアント追加に対応できるモノレポ構成です。
 
-## 必要環境
+## 本番構成
 
-- PHP 8.0+（openssl, pdo_mysql 拡張必須）
-- MariaDB 10.5+ / MySQL 5.7+
-- Apache（mod_rewrite, mod_headers）
+| 要素 | URL | 配置先 |
+| --- | --- | --- |
+| Web フロントエンド（FE） | `https://okodukai.dttjp.com/` | Cloudflare Pages（`apps/web`） |
+| バックエンド API（BE） | `https://api.dttjp.com/okodukai/v1/api.php` | シンフリー鯖（`backend/`） |
 
-## セットアップ手順
+- Cloudflare Origin Rules で `api.dttjp.com/okodukai/*` を `sf-sv238.dttjp.com` の `okodukai/` へ転送
+- シンフリー鯖側では `api.dttjp.com` がサブドメイン指定されているため、`okodukai/v1/` に配置するだけで到達
 
-### 1. ファイル配置
-
-```
-/var/www/                    ← Web公開領域外
-  config/
-    config.php               ← 設定ファイル（重要）
-
-/var/www/html/kakeibo/       ← Web公開領域
-  index.php
-  .htaccess
-  includes/
-  pages/
-```
-
-### 2. データベース作成
-
-```bash
-mysql -u root -p < schema.sql
-```
-
-### 3. 設定ファイル編集
-
-`config/config.php` を編集：
-
-```php
-define('SYSTEM_ENCRYPTION_KEY', 'ここを32文字以上のランダム文字列に変更');
-define('DB_USER', 'kakeibo_user');
-define('DB_PASS', '安全なパスワード');
-```
-
-### 4. DBユーザー作成
-
-schema.sql 末尾のコメントアウトを外して実行：
-
-```sql
-CREATE USER 'kakeibo_user'@'localhost' IDENTIFIED BY 'パスワード';
-GRANT SELECT, INSERT, UPDATE, DELETE ON kakeibo.* TO 'kakeibo_user'@'localhost';
-```
-
-### 5. Basic認証の設定
-
-```bash
-htpasswd -c /etc/apache2/.htpasswd ユーザー名
-```
-
-`.htaccess` の `AuthUserFile` パスを実際のパスに変更。
-
-### 6. config.php パスの確認
-
-`includes/bootstrap.php` の `$configPath` を実際のパスに変更。
-
----
-
-## セキュリティ設計
-
-| 層 | 手段 |
-|---|---|
-| ネットワーク層 | .htaccess Basic認証 |
-| アプリ認証層 | PHP独自ログイン（Argon2id） |
-| データ暗号化 | AES-256-GCM |
-| 暗号鍵管理 | システムキー × ユーザーキー（複合） |
-| CSRF対策 | トークン検証 |
-| XSS対策 | htmlspecialchars 全出力 |
-| SQLi対策 | PDO prepared statements |
-
-### 暗号化の仕組み
+## ディレクトリ構成
 
 ```
-システムキー (config.php)
-         ↓ SHA-256
-      +-------+      PBKDF2(100000回)
-      | 複合  | ← ユーザーパスワード + ユーザーソルト(DB)
-      | キー  |
-      +-------+
-         ↓
-   AES-256-GCM で各フィールド暗号化
-   [IV:TAG:CIPHERTEXT] として BASE64保存
+okodukai/
+├── apps/
+│   ├── web/                    # Cloudflare Pages 用静的 Web/PWA クライアント（見た目・UI無変更）
+│   │   ├── _headers            # Cloudflare Pages セキュリティヘッダ・キャッシュ設定
+│   │   ├── config.js           # API_BASE_URL: https://api.dttjp.com/okodukai/v1/api.php
+│   │   ├── index.html          # SPA シェル
+│   │   ├── css/                # 既存デザインをそのまま維持
+│   │   ├── js/                 # APIクライアント・ルーター・全9画面
+│   │   ├── assets/icons/       # PWA アイコン
+│   │   ├── manifest.json       # PWA マニフェスト
+│   │   ├── sw.js               # 静的アセット専用 Service Worker
+│   │   └── 400.html〜510.html  # 静的エラーページ
+│   └── README.md               # 将来クライアント（android/ ios/ desktop/ 等）追加ガイド
+├── backend/                    # シンフリー鯖配置用 PHP JSON API（okodukai/v1/ 配下に配置）
+│   ├── .htaccess               # DirectoryIndex api.php + 内部ディレクトリ保護
+│   ├── api.php                 # API エントリポイント
+│   ├── config/config.php       # 環境変数優先・新構成向け既定値（CORS / WebAuthn / TRUST_PROXY）
+│   ├── includes/               # 既存ロジック（Cloudflare IP・Cookie SameSite 一貫化済み）
+│   ├── migrations/             # DB 移行 SQL
+│   ├── sessions/               # セッション保存用
+│   └── schema.sql              # DB スキーマ
+├── docs/
+│   ├── DEPLOY_CLOUDFLARE.md    # Cloudflare Pages + Origin Rules + シンフリー鯖 手順書
+│   ├── NATIVE_CLIENT_API.md    # ネイティブクライアント連携 API 仕様
+│   └── SECURITY_AUDIT_REPORT.md
+└── LICENSE
 ```
 
-DBが流出しても、ログインセッション（ユーザーパスワード）なしでは復号不可。
+## 主な変更点（旧 `okodukai-separated` からの差分）
 
----
+- **リポジトリ整理**: `frontend/` → `apps/web/` に移動し、将来の別クライアント追加に対応。ドキュメントを `docs/` に集約。
+- **Cloudflare Pages 対応**: `apps/web/config.js` と `apps/web/js/api.js` の接続先を `https://api.dttjp.com/okodukai/v1/api.php` に更新し、`apps/web/_headers` を追加（`.htaccess` は削除）。
+- **API / Cloudflare Origin Rules 対応**:
+  - `backend/includes/bootstrap.php`: `TRUST_PROXY=1` 時に `CF-Connecting-IP` を優先取得。`sessionCookieSameSite()` ヘルパーを追加。
+  - `backend/includes/auth.php`, `vault.php`: ハードコードされていた `'samesite' => 'Lax'` を `sessionCookieSameSite()` に統一（`OKODUKAI_COOKIE_SAMESITE=None` 指定時に全 Cookie へ反映されるよう修正）。
+  - `backend/config/config.php`: `ALLOWED_ORIGINS` / `TRUST_PROXY` / `WEBAUTHN_ORIGIN` / `WEBAUTHN_RP_ID` を新構成向け既定値に更新（環境変数での上書きは維持）。
+  - `backend/.htaccess`: `DirectoryIndex api.php` を追加。
+- **見た目・機能・データ互換性**: `index.html`、`css/app.css`、`js/app.js`、`js/views/*`、`assets/*`、`manifest.json`、`sw.js`、`schema.sql`、暗号化・認証ロジックは一切変更なし。
 
-## ファイル構成
-
-```
-kakeibo/
-├── index.php              # ルーター・コントローラー
-├── .htaccess              # セキュリティ設定
-├── schema.sql             # DBスキーマ
-├── config/
-│   └── config.php         # 設定（Web公開外に配置）
-├── includes/
-│   ├── bootstrap.php      # 初期化
-│   ├── database.php       # DB接続（シングルトン）
-│   ├── encryption.php     # AES-256-GCM暗号化
-│   ├── auth.php           # 認証クラス
-│   ├── models.php         # Wallet/Category/Transactionモデル
-│   └── helpers.php        # ユーティリティ関数
-└── pages/
-    ├── layout.php          # HTMLレイアウト
-    ├── login.php           # ログインページ
-    ├── register.php        # 新規登録ページ
-    ├── dashboard.php       # ダッシュボード
-    ├── transactions.php    # 収支明細
-    ├── wallets.php         # ウォレット管理
-    └── categories.php      # カテゴリ管理
-```
-
-## 機能一覧
-
-- ✅ ユーザー登録・ログイン（Argon2id）
-- ✅ セッション管理（タイムアウト付き）
-- ✅ CSRF対策
-- ✅ ウォレット管理（現金/プリペイド/ギフト）
-- ✅ カテゴリ管理（収入用/支出用フラグ）
-- ✅ 取引記録・編集・削除
-- ✅ 月別明細表示
-- ✅ 月別サマリー（収入/支出/収支）
-- ✅ カテゴリ別支出分析
-- ✅ 年間月別推移グラフ
-- ✅ ウォレット別残高計算（PHP側集計）
-- ✅ 全データAES-256-GCM暗号化
-
----
-
-## バージョニング運用ルール
-
-本アプリは `config/config.php` の `APP_VERSION` を現在バージョンとして扱います。
-
-- 現在バージョン: **1.1.0**
-- 形式: `MAJOR.MINOR.PATCH`（セマンティックバージョニング）
-
-更新時の目安:
-
-- **小さな変化（PATCH）**  
-  例: バグ修正、文言修正、UI微調整、互換性に影響しない軽微改善  
-  `1.0.0 -> 1.0.1`
-- **中程度の機能追加（MINOR）**  
-  例: 後方互換を保った新機能追加、設定項目追加、画面追加  
-  `1.0.0 -> 1.1.0`
-- **大きな変化（MAJOR）**  
-  例: 後方互換を壊す変更、DB/認証フローの大幅変更  
-  `1.0.0 -> 2.0.0`
-
-また、設定画面の最下部に現在のバージョンを表示します。
+詳細な手順は [`docs/DEPLOY_CLOUDFLARE.md`](docs/DEPLOY_CLOUDFLARE.md) を参照してください。
