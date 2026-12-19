@@ -785,6 +785,15 @@ class OfflineSyncRepository(context: Context) {
     val payload = runCatching { JSONObject(mut.payloadJson) }.getOrNull() ?: JSONObject()
     val serverSnap = decodeTxSnapshot(mut.serverSnapshotJson)
 
+    // USE_LOCAL の add 再送では、送信前に冪等キーを発行・永続化する。
+    // サーバー側でコミット後にレスポンスが失われても、解決し直したときの再送が
+    // 二重登録にならない（syncPendingMutations と同じ手順）。
+    if (resolution == ConflictResolution.USE_LOCAL && mut.action == "add"
+        && payload.optString("idempotency_key").isBlank()) {
+      payload.put("idempotency_key", UUID.randomUUID().toString())
+      dao.insertMutation(mut.copy(payloadJson = payload.toString()))
+    }
+
     val outcome: ApiResult<String> =
       when (resolution) {
         ConflictResolution.USE_LOCAL -> {

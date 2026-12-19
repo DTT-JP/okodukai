@@ -30,9 +30,12 @@ function bootFatal(string $logMessage): never {
 require_once __DIR__ . '/version.php';
 
 // 設定ファイル探索（優先順）。いずれも存在しなければ起動しない（fail-closed）
+//  - v1本番配置（includes を公開領域の外に置く運用）: 5階層上の config/config.php
+//  - backend/ をそのまま配置した運用: includes の1つ上 = backend/config/config.php
 $__candidates = array_filter([
     (string)getenv('OKODUKAI_CONFIG'),                 // 明示指定
     __DIR__ . '/../../../../../config/config.php',        // v1
+    __DIR__ . '/../config/config.php',                    // backend同梱構成
 ]);
 $__configPath = null;
 foreach ($__candidates as $__c) {

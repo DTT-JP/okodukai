@@ -559,8 +559,11 @@ class TransactionModel {
 
     /**
      * $idempotencyKey はクライアントが生成するUUID。指定時は (user_id, idempotency_key) で
-     * 既に登録済みなら二重にINSERTせず成功として返す（通信断でレスポンスを受け取れず
-     * 再送されたケースの二重登録防止）。NULL の場合は従来どおり常に新規登録する。
+     * 登録済みの取引を特定し、二重にINSERTしない（通信断でレスポンスを受け取れず
+     * 再送されたケースの二重登録防止）。内容が同一ならそのまま成功とし、コミット後に
+     * クライアント側で編集されて再送された場合は既存行を更新して成功とする
+     * （編集済みの内容がキューから消えて失われるのを防ぐ）。
+     * NULL の場合は従来どおり常に新規登録する。
      */
     public function create(int $userId, int $walletId, int $categoryId, int $amount, string $description, string $notes, string $date, string $type, ?string $idempotencyKey = null): bool {
         if (!$this->validateInput($userId, $walletId, $categoryId, $amount, $date, $type)) return false;
@@ -570,13 +573,12 @@ class TransactionModel {
         if ($idempotencyKey !== null && !preg_match('/^[A-Za-z0-9_-]{1,36}$/', $idempotencyKey)) {
             $idempotencyKey = null;
         }
-        $findByIdempotencyKey = function() use ($userId, $idempotencyKey): bool {
-            if ($idempotencyKey === null) return false;
-            $stmt = $this->db->prepare('SELECT 1 FROM transactions WHERE user_id=? AND idempotency_key=?');
-            $stmt->execute([$userId, $idempotencyKey]);
-            return (bool)$stmt->fetchColumn();
-        };
-        if ($findByIdempotencyKey()) return true;
+        if ($idempotencyKey !== null) {
+            $existing = $this->findByIdempotencyKey($userId, $idempotencyKey);
+            if ($existing !== null) {
+                return $this->applyIdempotentReplay($existing, $userId, $walletId, $categoryId, $amount, $description, $notes, $date, $type);
+            }
+        }
         $tx = null;
         try {
             // AADに行IDをバインドするため、INSERT→lastInsertId→UPDATE の2段階で書き込む
@@ -596,9 +598,12 @@ class TransactionModel {
             return true;
         } catch (PDOException $e) {
             if ($tx !== null) DbTx::rollback($this->db, $tx);
-            // 同一キーの並行INSERTと競合した場合は登録済みとして成功扱いにする
-            if ($idempotencyKey !== null && (string)$e->getCode() === '23000' && $findByIdempotencyKey()) {
-                return true;
+            // 同一キーの並行INSERTと競合した場合は既存行への再送として扱う
+            if ($idempotencyKey !== null && (string)$e->getCode() === '23000') {
+                $existing = $this->findByIdempotencyKey($userId, $idempotencyKey);
+                if ($existing !== null) {
+                    return $this->applyIdempotentReplay($existing, $userId, $walletId, $categoryId, $amount, $description, $notes, $date, $type);
+                }
             }
             appLog('error', 'TransactionModel::create: '.$e->getMessage());
             return false;
@@ -607,6 +612,31 @@ class TransactionModel {
             appLog('error', 'TransactionModel::create: '.$e->getMessage());
             return false;
         }
+    }
+
+    /** 冪等キーで既存取引を検索する（復号済み行を返す） */
+    private function findByIdempotencyKey(int $userId, string $idempotencyKey): ?array {
+        $stmt = $this->db->prepare('SELECT id FROM transactions WHERE user_id=? AND idempotency_key=?');
+        $stmt->execute([$userId, $idempotencyKey]);
+        $id = $stmt->fetchColumn();
+        if ($id === false) return null;
+        return $this->findById((int)$id, $userId);
+    }
+
+    /**
+     * 冪等キーで既に登録済みの取引への再送を解決する。
+     * 内容が同一なら成功とし、異なる場合は既存行を今回の内容で更新して成功とする。
+     */
+    private function applyIdempotentReplay(array $existing, int $userId, int $walletId, int $categoryId, int $amount, string $description, string $notes, string $date, string $type): bool {
+        $unchanged = (int)($existing['wallet_id'] ?? 0) === $walletId
+            && (int)($existing['category_id'] ?? 0) === $categoryId
+            && (int)($existing['amount'] ?? 0) === $amount
+            && (string)($existing['description'] ?? '') === $description
+            && (string)($existing['notes'] ?? '') === $notes
+            && (string)($existing['t_date'] ?? '') === $date
+            && (string)($existing['type'] ?? '') === $type;
+        if ($unchanged) return true;
+        return $this->update((int)$existing['id'], $userId, $walletId, $categoryId, $amount, $description, $notes, $date, $type);
     }
 
     public function update(int $id, int $userId, int $walletId, int $categoryId, int $amount, string $description, string $notes, string $date, string $type): bool {
