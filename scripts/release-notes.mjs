@@ -136,17 +136,19 @@ async function askGemini(prs) {
   if (process.env.OKODUKAI_GEMINI_MOCK) return JSON.parse(readFileSync(process.env.OKODUKAI_GEMINI_MOCK, 'utf8'));
   const key = process.env.GOOGLE_AI_API_KEY;
   if (!key) throw new Error('GOOGLE_AI_API_KEY が未設定です');
+  console.log(`Gemini 呼び出し: PR ${prs.length} 件 / model=${MODEL}`);
   const res = await fetch(ENDPOINT, {
     method: 'POST',
     headers: { 'x-goog-api-key': key, 'Content-Type': 'application/json' },
-    signal: AbortSignal.timeout(5 * 60 * 1000),
+    signal: AbortSignal.timeout(8 * 60 * 1000),
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: SYSTEM }] },
-      contents: [{ role: 'user', parts: [{ text: JSON.stringify(prs.map(({ number, title, body, labels, files }) => ({ number, title, body, labels, files: files.slice(0, 40) }))) }] }],
-      generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, temperature: 0.2 },
+      contents: [{ role: 'user', parts: [{ text: JSON.stringify(prs.map(({ number, title, body, labels, files }) => ({ number, title, body: (body || '').slice(0, 600), labels, files: files.slice(0, 15) }))) }] }],
+      // thinkingLevel 既定は HIGH で非常に遅いので LOW にする（要約・分類には十分）。MINIMAL / thinkingBudget は 400 エラーになる。
+      generationConfig: { responseMimeType: 'application/json', responseSchema: SCHEMA, temperature: 0.2, maxOutputTokens: 32768, thinkingConfig: { thinkingLevel: 'LOW' } },
     }),
   });
-  const raw = await res.text();
+  const raw = await res.text().catch((e) => { throw new Error(`Gemini の応答の受信に失敗: ${e.name}`); });
   if (!res.ok) throw new Error(`Gemini API エラー ${res.status}: ${raw.slice(0, 500)}`);
   const j = JSON.parse(raw);
   const cand = j.candidates?.[0];
@@ -222,7 +224,10 @@ ${list}
 `;
 } else if (mode === 'release') {
   let items = [];
-  if (prs.length) items = validateAndComplete(await askGemini(prs), prs);   // ← 呼び出しは1回だけ
+  if (prs.length) items = validateAndComplete(await askGemini(prs).catch((e) => {
+    if (e?.name === 'TimeoutError' || e?.name === 'AbortError') throw new Error('Gemini が 8 分以内に応答しませんでした（タイムアウト）。時間をおいて Re-run してください。');
+    throw e;
+  }), prs);   // ← 呼び出しは1回だけ
   md = `## 日本語
 
 ${apiLine('ja')}
