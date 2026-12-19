@@ -1,0 +1,38 @@
+name: PR to dev
+# dev への PR: 「そもそもビルドできるか」だけを確認する（Fork からの PR でも動く。シークレットは使わない）
+on:
+  pull_request:
+    branches: [dev]
+permissions:
+  contents: read
+concurrency:
+  group: pr-dev-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  web:
+    uses: ./.github/workflows/_web.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+  backend:
+    uses: ./.github/workflows/_backend.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+  android:
+    uses: ./.github/workflows/_android.yml
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+      variant: debug
+      app-id: com.dttjp.okodukai.dev
+      version-name: pr-${{ github.event.pull_request.number }}
+      version-code: '1'
+      apk-name: okodukai-pr.apk
+      artifact: android-pr
+  gate:
+    name: Dev build
+    if: always()
+    needs: [web, backend, android]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '${{ toJSON(needs) }}'
+          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}" = "false" ]

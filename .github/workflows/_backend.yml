@@ -1,0 +1,35 @@
+name: _backend (reusable)
+on:
+  workflow_call:
+    inputs:
+      ref:      { type: string,  default: '' }
+      version:  { type: string,  default: 'dev' }
+      package:  { type: boolean, default: false }
+      artifact: { type: string,  default: 'backend' }
+permissions:
+  contents: read
+jobs:
+  backend:
+    name: Backend check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ inputs.ref }}' }
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: '8.3', tools: none }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: PHP syntax check
+        run: |
+          find backend -name '*.php' -print0 | xargs -0 -n1 -P4 php -l > /dev/null
+          echo "all PHP files are syntactically valid"
+      - name: Package (config/ と sessions/ は含めない)
+        if: inputs.package
+        run: |
+          mkdir -p out stage
+          tar -C backend --exclude='./config' --exclude='./sessions' -cf - . | tar -C stage -xf -
+          node scripts/version.mjs write-backend stage/includes/version.php "${{ inputs.version }}"
+          (cd stage && zip -qr "$GITHUB_WORKSPACE/out/okodukai-backend-${{ inputs.version }}.zip" .)
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with: { name: '${{ inputs.artifact }}', path: out/*, if-no-files-found: error }

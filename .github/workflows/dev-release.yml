@@ -1,0 +1,82 @@
+name: Dev pre-release
+# dev が更新されるたびに、debug APK 付きの Pre-release（タグ dev・常に最新1件だけ）を作り直す。
+# FTP も Gemini も動かさない。
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: dev-release
+  cancel-in-progress: true
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      base: ${{ steps.v.outputs.base }}
+      n: ${{ steps.v.outputs.n }}
+      code: ${{ steps.v.outputs.code }}
+      sha: ${{ steps.v.outputs.sha }}
+      short: ${{ steps.v.outputs.short }}
+      version: ${{ steps.v.outputs.version }}
+      name: ${{ steps.v.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - run: git fetch --tags --force
+      - id: v
+        run: node scripts/version.mjs dev --github-output
+
+  android:
+    needs: version
+    uses: ./.github/workflows/_android.yml
+    secrets: inherit
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      variant: debug
+      app-id: com.dttjp.okodukai.dev
+      version-name: dev ${{ needs.version.outputs.version }}
+      version-code: ${{ needs.version.outputs.code }}
+      app-label: お小遣い帳 Dev
+      require-key: true
+      apk-name: okodukai-dev-${{ needs.version.outputs.version }}.apk
+      artifact: android-dev
+
+  web-check:
+    needs: version
+    uses: ./.github/workflows/_web.yml
+    with: { ref: '${{ needs.version.outputs.sha }}' }
+  backend-check:
+    needs: version
+    uses: ./.github/workflows/_backend.yml
+    with: { ref: '${{ needs.version.outputs.sha }}' }
+
+  publish:
+    needs: [version, android, web-check, backend-check]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, ref: '${{ needs.version.outputs.sha }}' }
+      - run: git fetch --tags --force
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/download-artifact@v4
+        with: { name: android-dev, path: out }
+      - name: Release notes (機械生成のみ)
+        run: node scripts/release-notes.mjs dev --out notes.md --sha '${{ needs.version.outputs.sha }}'
+      - name: SHA-256
+        working-directory: out
+        run: for f in *.apk; do sha256sum "$f" | tee "$f.sha256"; done
+      - name: Replace dev pre-release
+        run: |
+          gh release delete dev --cleanup-tag --yes 2>/dev/null || true
+          git push origin :refs/tags/dev 2>/dev/null || true
+          gh release create dev out/* \
+            --target '${{ needs.version.outputs.sha }}' \
+            --title '${{ needs.version.outputs.name }}' \
+            --notes-file notes.md \
+            --prerelease

@@ -1,0 +1,78 @@
+name: _android (reusable)
+on:
+  workflow_call:
+    inputs:
+      ref:          { type: string,  default: '' }
+      variant:      { type: string,  required: true, description: 'debug | release' }
+      app-id:       { type: string,  required: true }
+      version-name: { type: string,  required: true }
+      version-code: { type: string,  required: true }
+      app-label:    { type: string,  default: 'お小遣い帳' }
+      require-key:  { type: boolean, default: false, description: 'リリース鍵での署名を必須にする（secrets 必須）' }
+      apk-name:     { type: string,  required: true }
+      artifact:     { type: string,  default: 'android' }
+permissions:
+  contents: read
+jobs:
+  android:
+    name: Android ${{ inputs.variant }} build
+    runs-on: ubuntu-latest
+    env:
+      KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+      KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ inputs.ref }}' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      # android-actions/setup-android@v3 は新しいランナー画像で `sdkmanager tools` が失敗するため使わない。
+      # ランナーには Android SDK が入っているので、ライセンス同意だけ行う（compileSdk 等は Gradle が自動取得）。
+      - name: Accept Android SDK licenses
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKM="$(ls "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -n1)"
+          yes | "$SDKM" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Prepare signing
+        id: sign
+        working-directory: apps/android
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+            echo "have_key=true" >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.require-key }}" = "true" ] || [ "${{ inputs.variant }}" = "release" ]; then
+            echo "::error::リリース用キーストア(ANDROID_KEYSTORE_BASE64)が未設定です。"; exit 1
+          else
+            echo "have_key=false" >> "$GITHUB_OUTPUT"
+          fi
+          # debug 鍵（debugConfig が参照）
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android -keypass android \
+              -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp -n .env.example .env 2>/dev/null || true
+      - name: Build APK
+        working-directory: apps/android
+        run: |
+          chmod +x ./gradlew
+          EXTRA=""
+          if [ "${{ inputs.variant }}" = "debug" ] && [ "${{ steps.sign.outputs.have_key }}" = "true" ]; then
+            EXTRA="-Pokodukai.signDebugWithRelease=true"
+          fi
+          TASK=$([ "${{ inputs.variant }}" = "release" ] && echo assembleRelease || echo assembleDebug)
+          ./gradlew --no-daemon "$TASK" $EXTRA \
+            -Pokodukai.applicationId="${{ inputs.app-id }}" \
+            -Pokodukai.versionName="${{ inputs.version-name }}" \
+            -Pokodukai.versionCode="${{ inputs.version-code }}" \
+            -Pokodukai.appLabel="${{ inputs.app-label }}"
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          APK=$(find apps/android/app/build/outputs/apk/${{ inputs.variant }} -name '*.apk' | head -n1)
+          test -n "$APK"
+          cp "$APK" "out/${{ inputs.apk-name }}"
+          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "out/${{ inputs.apk-name }}" | head -3 || true
+      - uses: actions/upload-artifact@v4
+        with: { name: '${{ inputs.artifact }}', path: out/*, if-no-files-found: error }

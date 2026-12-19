@@ -1,0 +1,5 @@
+{
+  "_comment": "Android の署名証明書とパッケージ名。assetlinks.json（Web ビルド時に自動生成）と、サーバーのパスキー origin 許可リスト（FTP配備時に自動生成）の両方がここから作られます。sha256 は keytool -list -v の SHA256 行（コロン区切り）。公開情報なので秘密ではありません。",
+  "packages": ["com.dttjp.okodukai", "com.dttjp.okodukai.dev"],
+  "sha256_cert_fingerprints": ["76:95:54:FA:66:07:03:0E:AF:50:8B:BA:FB:0B:4C:BB:CB:06:BD:4B:93:8C:77:5B:60:FD:BE:4D:D8:16:1D:FC"]
+}

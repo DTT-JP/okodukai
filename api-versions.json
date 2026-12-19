@@ -1,0 +1,5 @@
+{
+  "_comment": "共通API契約のバージョン。移行期は current=v3, legacy=[v1,v2] のように書きます。サーバーが返し、Web設定画面・リリースノートに表示されます。",
+  "current": "v1",
+  "legacy": []
+}

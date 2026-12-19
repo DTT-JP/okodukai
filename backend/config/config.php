@@ -74,7 +74,7 @@ define('WEBAUTHN_REQUIRE_UV', $__env('OKODUKAI_WEBAUTHN_REQUIRE_UV', '0') === '1
 
 // アプリケーション設定
 define('APP_NAME', 'お小遣い帳');
-define('APP_VERSION', '2.0.1');
+define('APP_VERSION', '2.0.1'); // 互換用（未使用）。表示バージョンは includes/version.php（CI生成）を参照します
 
 // タイムゾーン
 date_default_timezone_set('Asia/Tokyo');

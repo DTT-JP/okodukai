@@ -1,0 +1,9 @@
+{
+  "_comment": "クライアント/サーバーの登録簿。リリースノートのPR集計（パスで振り分け）に使います。新しいクライアント(Windows/macOS/Linux/iOS等)は clients に1件足すだけで集計に出ます。",
+  "clients": [
+    { "id": "web",     "label": { "ja": "Webクライアント",     "en": "Web client" },     "paths": ["apps/web/"] },
+    { "id": "android", "label": { "ja": "Androidクライアント", "en": "Android client" }, "paths": ["apps/android/"] }
+  ],
+  "server": { "id": "backend", "label": { "ja": "バックエンド", "en": "Backend" }, "paths": ["backend/"] },
+  "other":  { "id": "other",   "label": { "ja": "その他", "en": "Other" } }
+}
