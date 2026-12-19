@@ -32,7 +32,7 @@ require_once __DIR__ . '/version.php';
 // 設定ファイル探索（優先順）。いずれも存在しなければ起動しない（fail-closed）
 $__candidates = array_filter([
     (string)getenv('OKODUKAI_CONFIG'),                 // 明示指定
-    __DIR__ . '/../../../../config/config.php',        // v1
+    __DIR__ . '/../../../../../config/config.php',        // v1
 ]);
 $__configPath = null;
 foreach ($__candidates as $__c) {
