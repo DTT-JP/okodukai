@@ -557,16 +557,32 @@ class TransactionModel {
         return true;
     }
 
-    public function create(int $userId, int $walletId, int $categoryId, int $amount, string $description, string $notes, string $date, string $type): bool {
+    /**
+     * $idempotencyKey はクライアントが生成するUUID。指定時は (user_id, idempotency_key) で
+     * 既に登録済みなら二重にINSERTせず成功として返す（通信断でレスポンスを受け取れず
+     * 再送されたケースの二重登録防止）。NULL の場合は従来どおり常に新規登録する。
+     */
+    public function create(int $userId, int $walletId, int $categoryId, int $amount, string $description, string $notes, string $date, string $type, ?string $idempotencyKey = null): bool {
         if (!$this->validateInput($userId, $walletId, $categoryId, $amount, $date, $type)) return false;
         $key = Encryption::getSessionKey();
         if ($key === null) return false;
+        // 形式の不正なキーは列に収まらないため、キーなしとして扱う
+        if ($idempotencyKey !== null && !preg_match('/^[A-Za-z0-9_-]{1,36}$/', $idempotencyKey)) {
+            $idempotencyKey = null;
+        }
+        $findByIdempotencyKey = function() use ($userId, $idempotencyKey): bool {
+            if ($idempotencyKey === null) return false;
+            $stmt = $this->db->prepare('SELECT 1 FROM transactions WHERE user_id=? AND idempotency_key=?');
+            $stmt->execute([$userId, $idempotencyKey]);
+            return (bool)$stmt->fetchColumn();
+        };
+        if ($findByIdempotencyKey()) return true;
         $tx = null;
         try {
             // AADに行IDをバインドするため、INSERT→lastInsertId→UPDATE の2段階で書き込む
             $tx = DbTx::begin($this->db);
-            $this->db->prepare('INSERT INTO transactions (user_id,wallet_id,category_id,amount_enc,description_enc,notes_enc,t_date,type) VALUES (?,?,?,?,?,?,?,?)')
-                ->execute([$userId,$walletId,$categoryId,'','',null,$date,$type]);
+            $this->db->prepare('INSERT INTO transactions (user_id,wallet_id,category_id,amount_enc,description_enc,notes_enc,t_date,type,idempotency_key) VALUES (?,?,?,?,?,?,?,?,?)')
+                ->execute([$userId,$walletId,$categoryId,'','',null,$date,$type,$idempotencyKey]);
             $newId = (int)$this->db->lastInsertId();
             $bind = Encryption::bindFor('transactions', ['type'=>$type,'t_date'=>$date,'wallet_id'=>$walletId,'category_id'=>$categoryId]);
             $amountEnc = Encryption::encrypt((string)$amount, $key, Encryption::aad('transactions', $newId, 'amount', $userId, $bind));
@@ -578,6 +594,14 @@ class TransactionModel {
                 ->execute([$amountEnc, $descEnc, $notesEnc, $newId, $userId]);
             DbTx::commit($this->db, $tx);
             return true;
+        } catch (PDOException $e) {
+            if ($tx !== null) DbTx::rollback($this->db, $tx);
+            // 同一キーの並行INSERTと競合した場合は登録済みとして成功扱いにする
+            if ($idempotencyKey !== null && (string)$e->getCode() === '23000' && $findByIdempotencyKey()) {
+                return true;
+            }
+            appLog('error', 'TransactionModel::create: '.$e->getMessage());
+            return false;
         } catch (Exception $e) {
             if ($tx !== null) DbTx::rollback($this->db, $tx);
             appLog('error', 'TransactionModel::create: '.$e->getMessage());

@@ -41,6 +41,15 @@ function loadStoredTheme(): ThemeMode {
   return 'system';
 }
 
+function hasStoredTheme(): boolean {
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) !== null;
+  } catch {
+    // ストレージにアクセスできない環境では「保存済みなし」としてサーバーのテーマを適用する
+    return false;
+  }
+}
+
 function resolveTheme(mode: ThemeMode): 'light' | 'dark' {
   if (mode === 'light' || mode === 'dark') return mode;
   if (typeof window !== 'undefined' && window.matchMedia) {
@@ -164,29 +173,30 @@ export default function App() {
   }, []);
 
   const refreshSession = useCallback(async () => {
-    setSessionError('');
-    const res = await apiGet<SessionPayload>('session');
-    if (!res.data || typeof res.data.auth_state !== 'string') {
-      setSessionError(
-        res.data?.error || 'APIサーバーに接続できませんでした。しばらく経ってから再試行してください。'
-      );
+    try {
+      setSessionError('');
+      const res = await apiGet<SessionPayload>('session');
+      if (!res.data || typeof res.data.auth_state !== 'string') {
+        setSessionError(
+          res.data?.error || 'APIサーバーに接続できませんでした。しばらく経ってから再試行してください。'
+        );
+        return;
+      }
+
+      const s = res.data as SessionPayload;
+      setSession(s);
+      if (s.flash?.message) {
+        setFlash({
+          kind: s.flash.type === 'success' ? 'success' : 'error',
+          text: s.flash.message,
+        });
+      }
+      if (s.auth_state === 'authenticated' && s.theme && !hasStoredTheme()) {
+        setTheme(s.theme);
+      }
+    } finally {
       setSessionLoading(false);
-      return;
     }
-
-    const s = res.data as SessionPayload;
-    setSession(s);
-    if (s.flash?.message) {
-      setFlash({
-        kind: s.flash.type === 'success' ? 'success' : 'error',
-        text: s.flash.message,
-      });
-    }
-    if (s.auth_state === 'authenticated' && s.theme && !localStorage.getItem(THEME_STORAGE_KEY)) {
-      setTheme(s.theme);
-    }
-
-    setSessionLoading(false);
   }, [setTheme]);
 
   useEffect(() => {
@@ -237,7 +247,7 @@ export default function App() {
     (nextSession: SessionPayload, nextRoute?: string) => {
       setSession(nextSession);
       if (nextSession.auth_state === 'authenticated') {
-        if (nextSession.theme && !localStorage.getItem(THEME_STORAGE_KEY)) {
+        if (nextSession.theme && !hasStoredTheme()) {
           setTheme(nextSession.theme);
         }
         setRefreshTick((t) => t + 1);

@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.Calendar
+import java.util.UUID
 
 enum class AppStage {
   INITIALIZING,
@@ -1044,6 +1045,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     viewModelScope.launch {
       val accKey = currentAccountKey()
       val amountLong = amount.toLongOrNull() ?: 0L
+      // オンライン送信で使ったキーと同一のものをオフラインキューにも引き継ぎ、再送時の二重登録を防ぐ
+      val idempotencyKey = UUID.randomUUID().toString()
       _uiState.update { it.copy(isBusy = true) }
 
       if (!checkNetworkConnected()) {
@@ -1056,6 +1059,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
           categoryId = categoryId,
           description = description,
           notes = notes,
+          idempotencyKey = idempotencyKey,
         )
         _uiState.update { it.copy(isBusy = false, isOffline = true) }
         emitSnackbar("オフラインで保存しました（オンライン復帰時に自動同期します）。")
@@ -1070,7 +1074,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
       when (
         val res =
-          api.addTransaction(type, date, amount, walletId, categoryId, description, notes, year, month)
+          api.addTransaction(
+            type,
+            date,
+            amount,
+            walletId,
+            categoryId,
+            description,
+            notes,
+            year,
+            month,
+            idempotencyKey = idempotencyKey,
+          )
       ) {
         is ApiResult.Success -> {
           emitSnackbar(res.data)
@@ -1092,6 +1107,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
               categoryId = categoryId,
               description = description,
               notes = notes,
+              idempotencyKey = idempotencyKey,
             )
             _uiState.update { it.copy(isBusy = false, isOffline = true) }
             emitSnackbar("オフライン保存に切り替えました（オンライン復帰時に自動同期します）。")
