@@ -60,7 +60,9 @@ CREATE TABLE IF NOT EXISTS transactions (
     notes_enc       TEXT DEFAULT NULL,
     t_date          DATE NOT NULL,
     type            ENUM('income', 'expense') NOT NULL,
+    idempotency_key VARCHAR(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL, -- Androidオフライン同期の再送防止用UUID（Web/CSV等はNULL）
     created_at      DATETIME DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uk_user_idempotency (user_id, idempotency_key),
     INDEX idx_user_date (user_id, t_date),
     INDEX idx_user_type (user_id, type),
     INDEX idx_wallet    (wallet_id),

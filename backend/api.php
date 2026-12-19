@@ -880,10 +880,13 @@ if ($action === 'add_transaction') {
     $amount = $validAmount($_POST['amount'] ?? '');
     $tDate  = $validDate($_POST['t_date'] ?? '');
     $type   = in_array($_POST['type'] ?? '', ['income','expense'], true) ? $_POST['type'] : '';
+    // Androidオフライン同期の再送防止キー。未指定（Web/CSV等）はキーなしで従来どおり登録する
+    $idempotencyKey = trim((string)($_POST['idempotency_key'] ?? ''));
     $ok = $amount !== null && $tDate !== null && $type !== ''
         && (new TransactionModel())->create($uid, (int)($_POST['wallet_id'] ?? 0), (int)($_POST['category_id'] ?? 0),
             $amount, mb_substr(trim((string)($_POST['description'] ?? '')), 0, 1000),
-            mb_substr(trim((string)($_POST['notes'] ?? '')), 0, 2000), $tDate, $type);
+            mb_substr(trim((string)($_POST['notes'] ?? '')), 0, 2000), $tDate, $type,
+            $idempotencyKey !== '' ? $idempotencyKey : null);
     jsonOut([
         'ok'      => $ok,
         'message' => $ok ? '取引を追加しました。' : '入力内容が正しくありません。',
