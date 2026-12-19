@@ -1,128 +1,24 @@
-<!DOCTYPE html>
-<html lang="ja" data-theme="dark">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<meta name="apple-mobile-web-app-capable" content="yes">
-<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<meta name="apple-mobile-web-app-title" content="お小遣い帳">
-<meta name="theme-color" content="#6ee7b7" media="(prefers-color-scheme: dark)">
-<meta name="theme-color" content="#059669" media="(prefers-color-scheme: light)">
-<link rel="manifest" href="manifest.json">
-<link rel="apple-touch-icon" href="assets/icons/icon-192.png">
-<title>お小遣い帳</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@300;400;500;700&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet">
-<script>
-/* テーマ即時適用（チラつき防止） */
-(function(){
-  var ls = 'system';
-  try { ls = localStorage.getItem('kakeibo_theme') || 'system'; } catch (e) {}
-  var r = (ls === 'system')
-    ? (window.matchMedia('(prefers-color-scheme:dark)').matches ? 'dark' : 'light')
-    : ls;
-  document.documentElement.setAttribute('data-theme', r);
-})();
-</script>
-<link rel="stylesheet" href="css/app.css">
-</head>
-<body>
-
-<div id="app-root">
-  <div class="auth-wrapper"><div class="auth-card" style="text-align:center;color:var(--muted)">読み込み中...</div></div>
-</div>
-
-<!-- 取引詳細モーダル -->
-<div class="modal-overlay detail-modal" id="modal-detail">
-  <div class="modal">
-    <div class="modal-title">📋 取引詳細</div>
-    <div id="detail-body"></div>
-    <div class="modal-actions">
-      <button class="btn btn-secondary" data-modal-close="modal-detail">閉じる</button>
-    </div>
-  </div>
-</div>
-
-<!-- 共通再認証モーダル -->
-<div class="modal-overlay" id="modal-reauth">
-  <div class="modal" style="max-width:420px">
-    <div class="modal-title" id="reauth-title">🔐 認証が必要です</div>
-    <p id="reauth-desc" style="font-size:.82rem;color:var(--muted);margin-bottom:1rem"></p>
-    <div id="reauth-error" class="flash flash-error" style="display:none"></div>
-
-    <!-- Step1: 手段選択 -->
-    <div id="reauth-step1">
-      <input type="hidden" id="reauth-purpose-field" value="">
-      <input type="hidden" id="reauth-extra-field" value="">
-      <input type="hidden" id="reauth-method-field" value="totp">
-      <input type="hidden" id="reauth-wallet-id" value="">
-      <input type="hidden" id="reauth-period-from" value="">
-      <input type="hidden" id="reauth-period-to" value="">
-      <div style="display:flex;flex-direction:column;gap:.55rem;margin-bottom:1rem">
-        <div id="reauth-totp-btn-wrap">
-          <button type="button" class="btn btn-primary" style="width:100%" onclick="reauthChoose('totp')">
-            📱 TOTPコードで認証
-          </button>
-        </div>
-        <div id="reauth-passkey-btn-wrap">
-          <button type="button" class="btn btn-secondary" style="width:100%" onclick="reauthChoose('passkey')">
-            🔑 パスキーで認証
-          </button>
-        </div>
-      </div>
-      <div class="modal-actions" style="margin-top:.5rem">
-        <button type="button" class="btn btn-secondary" onclick="closeReauth()">キャンセル</button>
-      </div>
-    </div>
-
-    <!-- Step2a: TOTP / バックアップコード入力 -->
-    <div id="reauth-step2-totp" style="display:none">
-      <form id="reauth-totp-form">
-        <div class="form-group">
-          <label>認証コードを入力</label>
-          <input type="text" name="code" id="reauth-totp-code" required
-                 maxlength="32" minlength="6" placeholder="6桁コード / バックアップコード"
-                 autocomplete="one-time-code"
-                 style="font-family:'DM Mono',monospace;font-size:1.1rem;text-align:center;letter-spacing:.15em">
-          <div style="font-size:.73rem;color:var(--muted);margin-top:.35rem">
-            ※ TOTPコード（6桁）またはバックアップコードを入力できます
-          </div>
-        </div>
-        <div class="modal-actions">
-          <button type="button" class="btn btn-secondary" onclick="reauthBack()">← 戻る</button>
-          <button type="submit" class="btn btn-primary">認証する</button>
-        </div>
-      </form>
-    </div>
-
-    <!-- Step2b: パスキー -->
-    <div id="reauth-step2-passkey" style="display:none">
-      <p style="font-size:.875rem;text-align:center;margin-bottom:1rem">パスキーを使って認証します</p>
-      <button class="btn btn-primary" style="width:100%" onclick="execPasskeyReauth()">🔑 パスキーで認証する</button>
-      <div id="reauth-pk-status" style="margin-top:.55rem;font-size:.8rem;color:var(--muted);text-align:center"></div>
-      <div class="modal-actions" style="margin-top:.75rem">
-        <button type="button" class="btn btn-secondary" onclick="reauthBack()">← 戻る</button>
-      </div>
-    </div>
-  </div>
-</div>
-
-<!-- 外部ライブラリ（元アプリと同一SRI） -->
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js" integrity="sha384-e6nUZLBkQ86NJ6TVVKAeSaK8jWa3NhkYWZFomE39AvDbQWeie9PlQqM3pmYW5d1g" crossorigin="anonymous"></script>
-<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js" integrity="sha384-3zSEDfvllQohrq0PHL1fOXJuC/jSOO34H46t6UQfobFOmxE5BpjjaIJY5F2/bMnU" crossorigin="anonymous"></script>
-
-<!-- フロントエンド設定 & アプリ本体 -->
-<script src="config.js"></script>
-<script src="js/api.js"></script>
-<script src="js/views/login.js"></script>
-<script src="js/views/register.js"></script>
-<script src="js/views/migrate.js"></script>
-<script src="js/views/dashboard.js"></script>
-<script src="js/views/transactions.js"></script>
-<script src="js/views/wallets.js"></script>
-<script src="js/views/wallet_detail.js"></script>
-<script src="js/views/categories.js"></script>
-<script src="js/views/settings.js"></script>
-<script src="js/app.js"></script>
-</body>
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>お小遣い帳 — Okodukai</title>
+    <meta name="description" content="線と文字、アイコンで構成されたミニマルな収支・資産管理ウェブアプリケーション。" />
+    <meta property="og:title" content="お小遣い帳 — Okodukai" />
+    <meta property="og:description" content="線と文字、アイコンで構成されたミニマルな収支・資産管理ウェブアプリケーション。" />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Manrope:wght@500;600;700&family=Noto+Sans+JP:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>
+

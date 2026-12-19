@@ -6,7 +6,7 @@
 
 | 要素 | URL | 配置先 |
 | --- | --- | --- |
-| Web フロントエンド（FE） | `https://okodukai.dttjp.com/` | Cloudflare Pages（`apps/web`） |
+| Web フロントエンド（FE） | `https://okodukai.dttjp.com/` | Cloudflare Pages（`apps/web`、ビルド出力 `dist`） |
 | バックエンド API（BE） | `https://api.dttjp.com/okodukai/v1/api.php` | シンフリー鯖（`backend/`） |
 
 - Cloudflare Origin Rules で `api.dttjp.com/okodukai/*` を `sf-sv238.dttjp.com` の `okodukai/` へ転送
@@ -17,16 +17,12 @@
 ```
 okodukai/
 ├── apps/
-│   ├── web/                    # Cloudflare Pages 用静的 Web/PWA クライアント（見た目・UI無変更）
-│   │   ├── _headers            # Cloudflare Pages セキュリティヘッダ・キャッシュ設定
-│   │   ├── config.js           # API_BASE_URL: https://api.dttjp.com/okodukai/v1/api.php
-│   │   ├── index.html          # SPA シェル
-│   │   ├── css/                # 既存デザインをそのまま維持
-│   │   ├── js/                 # APIクライアント・ルーター・全9画面
-│   │   ├── assets/icons/       # PWA アイコン
-│   │   ├── manifest.json       # PWA マニフェスト
-│   │   ├── sw.js               # 静的アセット専用 Service Worker
-│   │   └── 400.html〜510.html  # 静的エラーページ
+│   ├── web/                    # 新 Web クライアント（modern / React + Vite + Tailwind）
+│   │   ├── src/                # 画面・API クライアント・型定義
+│   │   ├── public/             # _headers / _redirects（Cloudflare Pages 用）
+│   │   ├── .env.production     # 本番ビルド時の API 接続先
+│   │   └── server.ts           # ローカル開発用 Express プロキシ（本番では未使用）
+│   ├── android/                # Android ネイティブクライアント（Kotlin / Jetpack Compose）
 │   └── README.md               # 将来クライアント（android/ ios/ desktop/ 等）追加ガイド
 ├── backend/                    # シンフリー鯖配置用 PHP JSON API（okodukai/v1/ 配下に配置）
 │   ├── .htaccess               # DirectoryIndex api.php + 内部ディレクトリ保護
@@ -40,6 +36,10 @@ okodukai/
 │   ├── DEPLOY_CLOUDFLARE.md    # Cloudflare Pages + Origin Rules + シンフリー鯖 手順書
 │   ├── NATIVE_CLIENT_API.md    # ネイティブクライアント連携 API 仕様
 │   └── SECURITY_AUDIT_REPORT.md
+├── .github/workflows/
+│   ├── pr-dev.yml / pr-main.yml          # PR のビルド確認（dev 向け / main 向け）
+│   ├── dev-release.yml                   # dev 更新 → debug APK の Pre-release
+│   └── release.yml                       # main 更新 → 署名付きAPK・FTP配備・Release
 └── LICENSE
 ```
 
@@ -55,3 +55,10 @@ okodukai/
 - **見た目・機能・データ互換性**: `index.html`、`css/app.css`、`js/app.js`、`js/views/*`、`assets/*`、`manifest.json`、`sw.js`、`schema.sql`、暗号化・認証ロジックは一切変更なし。
 
 詳細な手順は [`docs/DEPLOY_CLOUDFLARE.md`](docs/DEPLOY_CLOUDFLARE.md) を参照してください。
+
+## ビルド・リリース（GitHub Actions）
+
+ブランチ運用（`main` / `dev` / `fix/*`）、自動リリース、バージョン採番、FTP 配備、署名付き APK の仕組みは [`docs/CICD.md`](docs/CICD.md) を参照してください。
+コントリビュートの方法は [`CONTRIBUTING.md`](CONTRIBUTING.md) にあります。
+
+詳しくは [`apps/android/README.md`](apps/android/README.md) を参照してください。

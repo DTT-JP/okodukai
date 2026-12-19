@@ -1,0 +1,108 @@
+name: PR to main
+# main への PR（dev からのみ）。順番に: 送り元 → シークレット → config.php → ビルド → ゲート
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, unlabeled, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+concurrency:
+  group: pr-main-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  source:
+    name: 1. dev からの PR か
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ] || [ "${{ github.head_ref }}" != "dev" ]; then
+            echo "::error::main へマージできるのは、このリポジトリの dev ブランチからの PR だけです（今回の送り元: ${{ github.event.pull_request.head.repo.full_name }}:${{ github.head_ref }}）。"
+            exit 1
+          fi
+
+  secrets:
+    name: 2. シークレットが揃っているか
+    needs: source
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_STORE_PASSWORD: ${{ secrets.ANDROID_STORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+    steps:
+      - run: |
+          missing=""
+          for n in ANDROID_KEYSTORE_BASE64 ANDROID_STORE_PASSWORD ANDROID_KEY_PASSWORD; do
+            [ -z "${!n}" ] && missing="$missing $n"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::未登録のシークレット:$missing （Settings → Secrets and variables → Actions）"
+            exit 1
+          fi
+          echo "Android 署名用のシークレットが登録されています（FTP / Gemini は Environment 'production' 側にあり、main でのみ参照されます）"
+
+  config:
+    name: 3. config.php の変更確認
+    needs: secrets
+    runs-on: ubuntu-latest
+    permissions: { contents: read, pull-requests: read }
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - uses: shivammathur/setup-php@v2
+        with: { php-version: '8.3', tools: none }
+      - name: Compare config.php
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          BASE='${{ github.event.pull_request.base.sha }}'
+          HEAD='${{ github.event.pull_request.head.sha }}'
+          F=backend/config/config.php
+          if git diff --quiet "$BASE" "$HEAD" -- "$F"; then echo "config.php に変更なし"; exit 0; fi
+          git show "$BASE:$F" > "$RUNNER_TEMP/old.php" 2>/dev/null || echo '-' > "$RUNNER_TEMP/none"
+          OLD="$RUNNER_TEMP/old.php"; [ -f "$RUNNER_TEMP/none" ] && OLD='-'
+          git show "$HEAD:$F" > "$RUNNER_TEMP/new.php"
+          if php scripts/check-config.php "$OLD" "$RUNNER_TEMP/new.php"; then exit 0; fi
+          # 実質的な変更あり → 本番の config を手動で直したら、PR に config-updated ラベルを付けると先へ進む
+          LABELS=$(gh pr view '${{ github.event.pull_request.number }}' --repo '${{ github.repository }}' --json labels -q '.labels[].name')
+          if echo "$LABELS" | grep -qx 'config-updated'; then
+            echo "::notice::config-updated ラベルあり。本番 config の更新済みとして進みます。"
+            exit 0
+          fi
+          echo "::error::config.php に実質的な変更があります。本番サーバーの config を手動で更新してから、この PR に「config-updated」ラベルを付けてください（付けると自動で再チェックされます）。"
+          exit 1
+
+  web:
+    name: 4. ビルド (Web)
+    needs: config
+    uses: ./.github/workflows/_web.yml
+    with: { ref: '${{ github.event.pull_request.head.sha }}' }
+  backend:
+    name: 4. ビルド (Backend)
+    needs: config
+    uses: ./.github/workflows/_backend.yml
+    with: { ref: '${{ github.event.pull_request.head.sha }}' }
+  android:
+    name: 4. ビルド (Android 署名付き release)
+    needs: config
+    uses: ./.github/workflows/_android.yml
+    secrets: inherit
+    with:
+      ref: ${{ github.event.pull_request.head.sha }}
+      variant: release
+      app-id: com.dttjp.okodukai
+      version-name: pr-check
+      version-code: '1'
+      apk-name: okodukai-pr-check.apk
+      require-key: true
+      artifact: android-pr-check
+
+  gate:
+    name: Main gate
+    if: always()
+    needs: [source, secrets, config, web, backend, android]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '${{ toJSON(needs) }}'
+          [ "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "false" ]

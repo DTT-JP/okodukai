@@ -293,6 +293,11 @@ final class WebAuthn
      */
     private static function originMatches(string $origin): bool
     {
+        // Android ネイティブ(Credential Manager)は origin を "android:apk-key-hash:<署名証明書SHA-256のbase64url>" で送ってくる。
+        // 登録済みの署名証明書(includes/android_fingerprints.php。CI が android-app-links.json から生成)と一致したときだけ許可する。
+        if (strncmp($origin, 'android:apk-key-hash:', 21) === 0) {
+            return self::androidOriginAllowed($origin);
+        }
         // 設定(WEBAUTHN_ORIGIN)があればそれと完全一致。無ければ「実際の接続スキーム + Host」と完全一致。
         // http/https の差異は、ループバック(localhost/127.0.0.1)での開発時のみ許容する。
         $configured = defined('WEBAUTHN_ORIGIN') ? (string)WEBAUTHN_ORIGIN : '';
@@ -311,6 +316,30 @@ final class WebAuthn
         if (in_array(strtolower((string)$bare), ['localhost', '127.0.0.1', '[::1]'], true)) {
             $originHost = self::originHost($origin);
             return $originHost !== null && strcasecmp($originHost, $host) === 0;
+        }
+        return false;
+    }
+
+    /** android:apk-key-hash:XXXX が、登録済みの署名証明書(SHA-256)のいずれかと一致するか。未登録なら常に拒否(fail-closed)。 */
+    private static function androidOriginAllowed(string $origin): bool
+    {
+        if (!preg_match('/^android:apk-key-hash:([A-Za-z0-9_-]{43})$/', $origin, $m)) {
+            return false;
+        }
+        $file = __DIR__ . '/android_fingerprints.php';
+        $list = is_file($file) ? require $file : [];
+        if (!is_array($list)) {
+            return false;
+        }
+        foreach ($list as $hex) {
+            $bin = @hex2bin(str_replace(':', '', (string)$hex));
+            if ($bin === false || strlen($bin) !== 32) {
+                continue;
+            }
+            $b64url = rtrim(strtr(base64_encode($bin), '+/', '-_'), '=');
+            if (hash_equals($b64url, $m[1])) {
+                return true;
+            }
         }
         return false;
     }

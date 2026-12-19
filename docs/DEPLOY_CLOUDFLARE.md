@@ -55,13 +55,16 @@
 
 Cloudflare Pages でこのリポジトリを接続し、以下のように設定します。
 
-- **Framework preset**: `None`
-- **Build command**: （空欄）
-- **Build output directory**: `apps/web`
+- **Framework preset**: `None`（または Vite）
+- **Root directory**: `apps/web`
+- **Build command**: `npm install && npm run build`
+- **Build output directory**: `dist`
 - **カスタムドメイン**: `okodukai.dttjp.com`
 
-`apps/web/config.js` はあらかじめ `https://api.dttjp.com/okodukai/v1/api.php` を指しています。
-`apps/web/_headers` によりセキュリティヘッダとキャッシュ設定が自動適用されます。
+`apps/web/.env.production` の `VITE_OKODUKAI_API_BASE` が `https://api.dttjp.com/okodukai/v1/api.php` を指しており、
+本番ではブラウザから API へ直接接続します（Express プロキシは使いません）。
+`apps/web/public/_headers` / `_redirects` によりセキュリティヘッダ・キャッシュ・SPA フォールバックが適用されます。
+Web 画面下部に表示される `Web x.y.z` のバージョンは、ビルド時に `scripts/version.mjs` が git 履歴から算出します（Pages のビルドでも自動。設定は不要）。
 
 ---
 

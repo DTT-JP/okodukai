@@ -1,0 +1,29 @@
+name: 機能の要望 / Feature request
+description: こんな機能がほしい、を教えてください / Suggest an idea
+labels: [enhancement]
+body:
+  - type: dropdown
+    id: area
+    attributes:
+      label: 対象 / Where
+      options: [Web, Android, サーバー (Backend / API), 新しいクライアント (Windows / macOS / Linux / iOS など), その他 / Other]
+    validations: { required: true }
+  - type: textarea
+    id: problem
+    attributes:
+      label: 困っていること / What problem are you trying to solve?
+    validations: { required: true }
+  - type: textarea
+    id: idea
+    attributes:
+      label: こうなるとうれしい / What would you like to see?
+  - type: textarea
+    id: alt
+    attributes:
+      label: 他に考えた方法 / Alternatives considered
+  - type: checkboxes
+    id: pr
+    attributes:
+      label: 自分で作る？ / Will you send a PR?
+      options:
+        - label: 自分で PR を送ってもよい / I can send a PR

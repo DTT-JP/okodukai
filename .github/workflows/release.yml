@@ -1,0 +1,165 @@
+name: Release
+# main に dev がマージされたら自動で:
+#   バージョン決定 → ビルド一式 → Gemini でノート作成(1回だけ) → FTP 配備 → タグ付け + GitHub Release
+# 途中で失敗したらリリースしない。「失敗したジョブのみ再実行」なら成功済みの Gemini 結果を使い回す（再呼び出ししない）。
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: '再リリースしたい main のコミット SHA（空なら最新）'
+        required: false
+        default: ''
+permissions:
+  contents: write
+concurrency:
+  group: release
+  cancel-in-progress: false
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      code: ${{ steps.v.outputs.code }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: ${{ inputs.sha || github.sha }}
+      - run: git fetch --tags --force
+      - id: v
+        run: node scripts/version.mjs release --github-output
+
+  web:
+    needs: version
+    uses: ./.github/workflows/_web.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.version }}
+      package: true
+  backend:
+    needs: version
+    uses: ./.github/workflows/_backend.yml
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      version: ${{ needs.version.outputs.version }}
+      package: true
+  android:
+    needs: version
+    uses: ./.github/workflows/_android.yml
+    secrets: inherit
+    with:
+      ref: ${{ needs.version.outputs.sha }}
+      variant: release
+      app-id: com.dttjp.okodukai
+      version-name: v${{ needs.version.outputs.version }}
+      version-code: ${{ needs.version.outputs.code }}
+      require-key: true
+      apk-name: okodukai-android-v${{ needs.version.outputs.version }}.apk
+
+  sources:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ needs.version.outputs.sha }}' }
+      - run: |
+          V='${{ needs.version.outputs.version }}'
+          mkdir -p out
+          git archive --format=zip --prefix="okodukai-$V/" -o "out/okodukai-source-$V.zip" HEAD
+          git archive --format=zip --prefix="okodukai-android-$V/" -o "out/okodukai-android-source-$V.zip" HEAD:apps/android
+      - uses: actions/upload-artifact@v4
+        with: { name: sources, path: out/*, if-no-files-found: error }
+
+  notes:
+    name: Release notes (Gemini)
+    needs: version
+    runs-on: ubuntu-latest
+    environment: production   # GOOGLE_AI_API_KEY は Environment secret（main のみ参照可）
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0, ref: '${{ needs.version.outputs.sha }}' }
+      - run: git fetch --tags --force
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - name: Generate (Gemini は1回だけ呼ぶ)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GOOGLE_AI_API_KEY: ${{ secrets.GOOGLE_AI_API_KEY }}
+        run: |
+          set -o pipefail
+          node scripts/release-notes.mjs release --out notes.md --sha '${{ needs.version.outputs.sha }}' --version '${{ needs.version.outputs.version }}' 2>&1 | tee notes.log
+      - uses: actions/upload-artifact@v4
+        with: { name: notes, path: notes.md, if-no-files-found: error }
+      - name: Keep log (失敗時の調査用)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: log-notes, path: notes.log, if-no-files-found: ignore, retention-days: 30 }
+
+  deploy:
+    name: Deploy backend (FTPS)
+    needs: [version, web, backend, android, sources, notes]   # すべて成功したときだけ動く
+    runs-on: ubuntu-latest
+    environment: production   # FTP の情報は Environment secrets（Deployment branches = main のみ）
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ needs.version.outputs.sha }}' }
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq lftp
+      - name: FTPS deploy
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          FTP_DIR: ${{ secrets.FTP_DIR }}
+          FTP_PORT: ${{ vars.FTP_PORT }}
+          FTP_VERIFY_CERT: ${{ vars.FTP_VERIFY_CERT }}
+          RELEASE_VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -o pipefail
+          bash scripts/deploy-ftp.sh 2>&1 | tee deploy.log
+      - name: Keep log (成功でも失敗でも残す)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with: { name: log-deploy-ftp, path: deploy.log, if-no-files-found: ignore, retention-days: 30 }
+      - name: Summary
+        if: always()
+        run: |
+          { echo '### FTP deploy (${{ needs.version.outputs.version }})'; echo '```'; tail -n 60 deploy.log 2>/dev/null || echo '(no log)'; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: [version, web, backend, android, sources, notes, deploy]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ needs.version.outputs.sha }}' }
+      - uses: actions/download-artifact@v4
+        with: { path: dl }
+      - name: Checksums
+        run: |
+          mkdir -p assets
+          find dl -type f ! -name notes.md ! -name '*.log' -exec cp {} assets/ \;
+          cd assets
+          for f in $(ls | grep -v '\.sha256$'); do sha256sum "$f" > "$f.sha256"; done
+          sha256sum $(ls | grep -v '\.sha256$') > SHA256SUMS
+          cat SHA256SUMS
+      - name: Compose body
+        run: |
+          { cat dl/notes/notes.md; echo; echo '---'; echo; echo '### SHA-256'; echo '```'; cat assets/SHA256SUMS; echo '```'; } > body.md
+      - name: Tag + Release (古い dev Pre-release は削除)
+        run: |
+          V='${{ needs.version.outputs.version }}'
+          gh release delete dev --cleanup-tag --yes 2>/dev/null || true
+          git push origin :refs/tags/dev 2>/dev/null || true
+          gh release delete "$V" --cleanup-tag --yes 2>/dev/null || true   # 同じ番号の再実行に備える
+          gh release create "$V" assets/* \
+            --target '${{ needs.version.outputs.sha }}' \
+            --title "Release $V" \
+            --notes-file body.md \
+            --latest

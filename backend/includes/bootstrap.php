@@ -26,6 +26,9 @@ function bootFatal(string $logMessage): never {
     exit;
 }
 
+// リリース番号 / API バージョン（CI が生成。config.php とは別管理）
+require_once __DIR__ . '/version.php';
+
 // 設定ファイル探索（優先順）。いずれも存在しなければ起動しない（fail-closed）
 $__candidates = array_filter([
     (string)getenv('OKODUKAI_CONFIG'),                 // 明示指定

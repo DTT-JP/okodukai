@@ -4,11 +4,10 @@
 
 ## 現在のクライアント
 
-- `web/` — 静的 Web / PWA クライアント（Cloudflare Pages で `https://okodukai.dttjp.com/` に配信）
+- `web/` — 新 Web クライアント（React + Vite。Cloudflare Pages で `https://okodukai.dttjp.com/` に配信）
+- `android/` — Android ネイティブアプリ（Kotlin / Jetpack Compose、長期デバイスセッション API 利用）
 
 ## 将来のクライアント追加例
-
-- `android/` — Android ネイティブアプリ（長期デバイスセッション API 利用）
 - `ios/` — iOS ネイティブアプリ
 - `desktop/` — Windows / macOS / Linux デスクトップアプリ
 

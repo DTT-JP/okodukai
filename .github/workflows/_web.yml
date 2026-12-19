@@ -1,0 +1,41 @@
+name: _web (reusable)
+on:
+  workflow_call:
+    inputs:
+      ref:         { type: string,  default: '' }
+      version:     { type: string,  default: 'dev', description: 'Web に埋め込むバージョン文字列' }
+      package:     { type: boolean, default: false, description: 'dist を zip にして成果物に出す' }
+      artifact:    { type: string,  default: 'web' }
+permissions:
+  contents: read
+jobs:
+  web:
+    name: Web build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: '${{ inputs.ref }}' }
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install
+        working-directory: apps/web
+        run: npm ci
+      - name: Type check
+        working-directory: apps/web
+        run: npm run lint
+      - name: Build
+        working-directory: apps/web
+        env:
+          OKODUKAI_WEB_VERSION: ${{ inputs.version }}
+        run: npm run build
+      - name: Package
+        if: inputs.package
+        run: |
+          mkdir -p out
+          (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/out/okodukai-web-${{ inputs.version }}.zip" .)
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with: { name: '${{ inputs.artifact }}', path: out/*, if-no-files-found: error }
