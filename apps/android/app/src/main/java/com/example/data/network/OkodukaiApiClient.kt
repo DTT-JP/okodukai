@@ -463,6 +463,7 @@ class OkodukaiApiClient {
     notes: String,
     year: Int,
     month: Int,
+    idempotencyKey: String? = null,
   ): ApiResult<String> =
     simplePost(
       "add_transaction",
@@ -476,6 +477,8 @@ class OkodukaiApiClient {
         "notes" to notes,
         "year" to year.toString(),
         "month" to month.toString(),
+        // オフライン再送時の二重登録防止。未指定時は空文字（サーバーはキーなしとして扱う）
+        "idempotency_key" to idempotencyKey.orEmpty(),
       ),
       "取引を追加しました。",
     )

@@ -38,7 +38,9 @@
 1. `backend/` の中身を、シンフリー鯖の `api.dttjp.com` サブドメイン公開ディレクトリ配下の **`okodukai/v1/`** に配置します。
    - 到達パス例: `<api.dttjp.comのpublic_html>/okodukai/v1/api.php`
 2. `config.php` は Web 公開領域外に置くか、`OKODUKAI_CONFIG` 環境変数で明示してください。
-   - `bootstrap.php` の既定探索先は `__DIR__ . '/../../../../config/config.php'`（`okodukai/v1/includes/` から 4 階層上）です。
+   - `bootstrap.php` の既定探索先は優先順に次の2つです（最初に見つかったものを読みます）。
+     1. `__DIR__ . '/../../../../../config/config.php'`（v1本番配置: `okodukai/v1/includes/` から 5 階層上の公開領域外）
+     2. `__DIR__ . '/../config/config.php'`（フォールバック: `backend/` をそのまま配置した場合の `backend/config/config.php`。`config/` は `.htaccess` で直接アクセスを拒否しています）
 3. 必要な環境変数（または `config.php` 定数）を確認します。
    - `OKODUKAI_SYSTEM_KEY`（必須・現行と同じ値）
    - `OKODUKAI_DB_PASS`（必須）

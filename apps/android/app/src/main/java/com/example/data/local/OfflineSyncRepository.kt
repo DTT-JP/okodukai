@@ -23,6 +23,7 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import kotlin.math.abs
 
 enum class ConflictResolution {
@@ -362,6 +363,8 @@ class OfflineSyncRepository(context: Context) {
     categoryId: Int,
     description: String,
     notes: String,
+    // オンライン送信で既に使ったキーと同一のものを引き継ぐ場合に指定する（再送時の二重登録防止）
+    idempotencyKey: String = UUID.randomUUID().toString(),
   ): TransactionItem {
     val minId = dao.getMinTxId(accountKey) ?: 0
     val tempId = if (minId < 0) minId - 1 else -1
@@ -407,6 +410,7 @@ class OfflineSyncRepository(context: Context) {
           put("notes", notes)
           put("year", y)
           put("month", m)
+          put("idempotency_key", idempotencyKey)
         }
         .toString()
 
@@ -467,6 +471,19 @@ class OfflineSyncRepository(context: Context) {
       )
     dao.upsertTransaction(updatedEntity)
 
+    // Check if an existing pending mutation already exists for this targetId
+    val existing =
+      dao.getAllMutations(accountKey).firstOrNull {
+        it.entityType == "transaction" && it.targetId == original.id
+      }
+    // 未同期の追加(add)への編集では、元の冪等キーを引き継いで再送時の二重登録を防ぐ
+    val preservedIdempotencyKey =
+      if (original.id < 0 && existing != null && existing.action == "add") {
+        runCatching { JSONObject(existing.payloadJson).optString("idempotency_key") }.getOrDefault("")
+      } else {
+        ""
+      }
+
     val payloadJson =
       JSONObject()
         .apply {
@@ -480,14 +497,9 @@ class OfflineSyncRepository(context: Context) {
           put("notes", notes)
           put("year", y)
           put("month", m)
+          if (preservedIdempotencyKey.isNotBlank()) put("idempotency_key", preservedIdempotencyKey)
         }
         .toString()
-
-    // Check if an existing pending mutation already exists for this targetId
-    val existing =
-      dao.getAllMutations(accountKey).firstOrNull {
-        it.entityType == "transaction" && it.targetId == original.id
-      }
 
     if (original.id < 0 && existing != null && existing.action == "add") {
       // Update pending offline add in place
@@ -566,6 +578,14 @@ class OfflineSyncRepository(context: Context) {
 
       when (mut.action) {
         "add" -> {
+          // 冪等キー未保有の旧ミューテーションは、送信前にキーを発行して永続化する。
+          // これ以降の再送（前回送信のコミット後切断を含む）ではサーバー側で二重登録されない。
+          var idempotencyKey = payload.optString("idempotency_key")
+          if (idempotencyKey.isBlank()) {
+            idempotencyKey = UUID.randomUUID().toString()
+            payload.put("idempotency_key", idempotencyKey)
+            dao.insertMutation(mut.copy(payloadJson = payload.toString()))
+          }
           val res =
             api.addTransaction(
               type = payload.optString("type"),
@@ -577,6 +597,7 @@ class OfflineSyncRepository(context: Context) {
               notes = payload.optString("notes"),
               year = payload.optInt("year"),
               month = payload.optInt("month"),
+              idempotencyKey = idempotencyKey,
             )
           when (res) {
             is ApiResult.Success -> {
@@ -590,6 +611,7 @@ class OfflineSyncRepository(context: Context) {
               }
               val updated =
                 mut.copy(
+                  payloadJson = payload.toString(),
                   status = "CONFLICT",
                   conflictReason = "サーバー登録エラー: ${res.message}",
                   serverSnapshotJson = "",
@@ -763,6 +785,15 @@ class OfflineSyncRepository(context: Context) {
     val payload = runCatching { JSONObject(mut.payloadJson) }.getOrNull() ?: JSONObject()
     val serverSnap = decodeTxSnapshot(mut.serverSnapshotJson)
 
+    // USE_LOCAL の add 再送では、送信前に冪等キーを発行・永続化する。
+    // サーバー側でコミット後にレスポンスが失われても、解決し直したときの再送が
+    // 二重登録にならない（syncPendingMutations と同じ手順）。
+    if (resolution == ConflictResolution.USE_LOCAL && mut.action == "add"
+        && payload.optString("idempotency_key").isBlank()) {
+      payload.put("idempotency_key", UUID.randomUUID().toString())
+      dao.insertMutation(mut.copy(payloadJson = payload.toString()))
+    }
+
     val outcome: ApiResult<String> =
       when (resolution) {
         ConflictResolution.USE_LOCAL -> {
@@ -778,6 +809,8 @@ class OfflineSyncRepository(context: Context) {
                 notes = payload.optString("notes"),
                 year = payload.optInt("year"),
                 month = payload.optInt("month"),
+                // 同じ論理的な追加の再送なので元のキーを再利用する
+                idempotencyKey = payload.optString("idempotency_key").takeIf { it.isNotBlank() },
               )
             "edit" -> {
               if (serverSnap == null) {
@@ -1132,6 +1165,8 @@ class OfflineSyncRepository(context: Context) {
     api: OkodukaiApiClient,
   ): Boolean {
     val (y, m) = parseYearMonthFromIso(date)
+    // オンライン送信とオフラインキューで同一キーを使い、コミット後切断でも二重登録しない
+    val idempotencyKey = UUID.randomUUID().toString()
     if (isOnline) {
       when (
         val res =
@@ -1145,6 +1180,7 @@ class OfflineSyncRepository(context: Context) {
             notes = notes,
             year = y,
             month = m,
+            idempotencyKey = idempotencyKey,
           )
       ) {
         is ApiResult.Success -> return false
@@ -1164,6 +1200,7 @@ class OfflineSyncRepository(context: Context) {
       categoryId = categoryId,
       description = description,
       notes = notes,
+      idempotencyKey = idempotencyKey,
     )
     return true
   }
